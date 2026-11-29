@@ -957,6 +957,8 @@ enum Cmd {
 
 enum Msg {
     Report(usize, Box<Report>),
+    /// The last check of the target failed, and why.
+    CheckFailed(usize, String),
     Log(usize, LogLine),
     Busy(usize, Option<&'static str>),
     Done(usize, Option<State>),
@@ -1034,6 +1036,8 @@ struct Target {
     host: String,
     error: Option<String>,
     report: Option<Report>,
+    /// Why the last check failed, until one succeeds again.
+    check_failed: Option<String>,
     busy: Option<&'static str>,
     last_unlock: Option<(Instant, Option<State>)>,
     logs: VecDeque<Entry>,
@@ -1229,7 +1233,10 @@ fn worker(
                         last_state = Some(now);
                         let _ = tx.send(Msg::Report(idx, Box::new(report)));
                     }
-                    Err(e) => ctx.log.error(format!("Status check failed: {e:#}")),
+                    Err(e) => {
+                        ctx.log.error(format!("Status check failed: {e:#}"));
+                        let _ = tx.send(Msg::CheckFailed(idx, format!("{e:#}")));
+                    }
                 }
                 let _ = tx.send(Msg::Unit(idx, UnitInfo::query(&unit)));
                 next = Instant::now() + refresh;
@@ -1529,6 +1536,7 @@ pub fn run(
             host,
             error: None,
             report: None,
+            check_failed: None,
             busy: None,
             last_unlock: None,
             logs: VecDeque::new(),
@@ -2137,7 +2145,11 @@ impl App {
 
     fn apply(&mut self, msg: Msg) {
         match msg {
-            Msg::Report(i, r) => self.targets[i].report = Some(*r),
+            Msg::Report(i, r) => {
+                self.targets[i].report = Some(*r);
+                self.targets[i].check_failed = None;
+            }
+            Msg::CheckFailed(i, why) => self.targets[i].check_failed = Some(why),
             Msg::Log(i, line) => self.push_entry(i, Entry::own(line)),
             Msg::Service(i, entry) => self.push_entry(i, entry),
             Msg::History(i, mut entries) => {
@@ -2983,11 +2995,17 @@ impl App {
     /// The host switcher: the hosts that match what is typed, one per line.
     fn draw_switcher(&mut self, f: &mut Frame) {
         let vis = self.visible();
+        let selected = self.list.selected();
         let items: Vec<ListItem> = vis
             .iter()
             .map(|&i| &self.targets[i])
-            .map(|t| {
-                let (icon, label, color) = summary(t);
+            .enumerate()
+            .map(|(row, t)| {
+                let (icon, label, mut color) = summary(t);
+                // The highlight is dark gray too: keep a dim state readable on it.
+                if selected == Some(row) && color == Color::DarkGray {
+                    color = Color::Gray;
+                }
                 let mut spans = vec![
                     Span::styled(format!("{icon} "), Style::new().fg(color)),
                     Span::styled(format!("{:<12}", t.name), Style::new().bold()),
@@ -3054,6 +3072,11 @@ impl App {
             lines.push(Line::from(Span::styled(
                 format!("Configuration error: {err}"),
                 Style::new().red(),
+            )));
+        } else if let Some(why) = &t.check_failed {
+            lines.push(Line::from(Span::styled(
+                format!("✖ Check failed: {why}"),
+                Style::new().red().bold(),
             )));
         } else if let Some(r) = &t.report {
             let (icon, label, color) = summary(t);
@@ -3480,6 +3503,10 @@ fn summary(t: &Target) -> (&'static str, String, Color) {
     if t.error.is_some() {
         return ("✖", "config error".into(), Color::Red);
     }
+    // A failed check makes an older report stale: say so rather than show it.
+    if t.check_failed.is_some() {
+        return ("✖", "check failed".into(), Color::Red);
+    }
     let Some(r) = &t.report else {
         return ("…", "checking".into(), Color::DarkGray);
     };
@@ -3588,6 +3615,7 @@ mod tests {
                     host: format!("h{i}.example"),
                     error: None,
                     report: None,
+                    check_failed: None,
                     busy: None,
                     last_unlock: None,
                     logs: VecDeque::new(),
@@ -3985,6 +4013,25 @@ mod tests {
         a.targets[0].unit.as_mut().unwrap().load = "not-found".into();
         a.key(KeyCode::Char('S'), KeyModifiers::NONE);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_failed_check_is_shown_until_one_succeeds() {
+        let mut a = app(1);
+        assert_eq!(summary(&a.targets[0]).1, "checking");
+        a.apply(Msg::CheckFailed(0, "refused".into()));
+        assert_eq!(
+            summary(&a.targets[0]),
+            ("✖", "check failed".into(), Color::Red)
+        );
+        // An older report does not hide that the last check failed.
+        a.targets[0].report = Some(report(TargetState::Unlocked("up".into()), None));
+        assert_eq!(summary(&a.targets[0]).1, "check failed");
+        a.apply(Msg::Report(
+            0,
+            Box::new(report(TargetState::Unlocked("up".into()), None)),
+        ));
+        assert_eq!(summary(&a.targets[0]).1, "unlocked");
     }
 
     fn report(state: TargetState, healthcheck: Option<&str>) -> Report {

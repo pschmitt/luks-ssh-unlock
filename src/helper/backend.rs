@@ -13,6 +13,10 @@
 //!   first: each component of the path belongs to root and is not writable by
 //!   anyone else. The existing logic opens those paths itself, which is only
 //!   safe because nobody else can change them; vetting is what makes it so.
+//!   The one exception is a baseline whose signature is required: it may sit
+//!   in the directory of the account the target pushes it with, so it is read
+//!   once into a private copy, and the signature check and the comparison
+//!   both use that copy.
 //! * The process environment was checked when the backend was built, so what
 //!   `ssh` and the checksum script inherit is a `PATH` of vetted directories
 //!   and a locale, nothing else.
@@ -23,7 +27,8 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -50,6 +55,16 @@ const IGNORED_KEYS: &[&str] = &["CREDENTIALS_DIRECTORY", "TMPDIR"];
 
 /// Longest accepted host name, user name or alias.
 const MAX_IDENTIFIER: usize = 255;
+/// Largest baseline or signature read from a receiver's directory (the
+/// receiver accepts archives up to 16 MiB).
+const MAX_BASELINE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The context of one call, and the private copy of a received baseline it
+/// may use, which lives as long as the context.
+struct Prepared {
+    ctx: Ctx,
+    _copy: Option<tempfile::TempDir>,
+}
 
 pub struct SystemBackend {
     vetter: Vetter,
@@ -92,7 +107,7 @@ impl SystemBackend {
         mode: Mode,
         force: bool,
         passphrase: bool,
-    ) -> Result<Ctx, Failure> {
+    ) -> Result<Prepared, Failure> {
         let mut s = Settings::resolve(&GlobalOpts::default(), &|key| {
             if IGNORED_KEYS.contains(&key) {
                 None
@@ -120,11 +135,67 @@ impl SystemBackend {
         s.tmpdir = self.scratch.clone();
 
         identifiers(&s)?;
-        self.vet(&s, script.as_deref(), force, passphrase)?;
         self.scratch_dir()?;
+        let copy = if force {
+            None
+        } else {
+            self.private_baseline(&mut s)?
+        };
+        self.vet(&s, script.as_deref(), force, passphrase)?;
 
         let log = Logger::with_sink(false, Arc::new(|_| {}));
-        Ctx::new(s, log, mode).map_err(|_| Failure::Operation)
+        let ctx = Ctx::new(s, log, mode).map_err(|_| Failure::Operation)?;
+        Ok(Prepared { ctx, _copy: copy })
+    }
+
+    /// When a signature is required, the signature is what makes a baseline
+    /// trustworthy, not who can write it: a baseline the target pushes lives
+    /// in a directory its receiver account owns. Such a baseline and its
+    /// signature are read once into a private directory, and the check
+    /// verifies and compares that copy, so the owner of the original cannot
+    /// swap it between the two. Without a required signature the baseline
+    /// must pass the vetting like any other file.
+    fn private_baseline(&self, s: &mut Settings) -> Result<Option<tempfile::TempDir>, Failure> {
+        let Some(baseline) = s.initrd.file.clone() else {
+            return Ok(None);
+        };
+        if !s.initrd.require_signature {
+            return Ok(None);
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("baseline.")
+            .tempdir_in(&self.scratch)
+            .map_err(|_| Failure::Environment)?;
+        let copy = dir.path().join("checksum");
+        let mut signature = baseline.as_os_str().to_owned();
+        signature.push(".sig");
+        for (from, to) in [
+            (baseline.as_path(), copy.clone()),
+            (Path::new(&signature), dir.path().join("checksum.sig")),
+        ] {
+            // A missing file stays missing: the check reports it.
+            let Some(received) = refuse(
+                "a received baseline",
+                from,
+                self.vetter.received(from, MAX_BASELINE_BYTES),
+            )?
+            else {
+                continue;
+            };
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&to)
+                .map_err(|_| Failure::Environment)?;
+            file.write_all(&received.data)
+                .map_err(|_| Failure::Environment)?;
+            // The age of the baseline is shown, so keep the original's.
+            file.set_modified(received.modified)
+                .map_err(|_| Failure::Environment)?;
+        }
+        s.initrd.file = Some(copy);
+        Ok(Some(dir))
     }
 
     /// Create the scratch directory if need be and check it like any other
@@ -150,25 +221,24 @@ impl SystemBackend {
         passphrase: bool,
     ) -> Result<(), Failure> {
         let v = &self.vetter;
-        let config = |r: Result<(), TrustError>| r.map_err(|_| Failure::Config);
 
-        config(v.file(&s.key))?;
+        refuse("SSH_KEY", &s.key, v.file(&s.key))?;
         if let Some(jump) = &s.jumphost
             && jump.key != s.key
         {
-            config(v.file(&jump.key))?;
+            refuse("SSH_JUMPHOST_KEY", &jump.key, v.file(&jump.key))?;
         }
         for file in [&s.known_hosts_file, &s.initrd_known_hosts_file]
             .into_iter()
             .flatten()
         {
-            config(v.file(file))?;
+            refuse("known_hosts", file, v.file(file))?;
         }
         if passphrase
             && s.passphrase.is_none()
             && let Some(file) = &s.passphrase_file
         {
-            config(v.file(file))?;
+            refuse("LUKS_PASSPHRASE_FILE", file, v.file(file))?;
         }
 
         self.command("ssh")?;
@@ -180,15 +250,28 @@ impl SystemBackend {
 
         // A forced unlock runs neither the check nor anything it needs.
         if !force && let Some(baseline) = &s.initrd.file {
-            config(v.optional_file(baseline).map(drop))?;
+            refuse(
+                "INITRD_CHECKSUM_FILE",
+                baseline,
+                v.optional_file(baseline).map(drop),
+            )?;
             let mut signature = baseline.as_os_str().to_owned();
             signature.push(".sig");
-            config(v.optional_file(Path::new(&signature)).map(drop))?;
+            let signature = Path::new(&signature);
+            refuse(
+                "the baseline signature",
+                signature,
+                v.optional_file(signature).map(drop),
+            )?;
             let script = script.ok_or(Failure::Config)?;
-            v.program(script, &self.env.dirs)
-                .map_err(|_| Failure::Config)?;
+            refuse(
+                "INITRD_CHECKSUM_SCRIPT",
+                script,
+                v.program(script, &self.env.dirs),
+            )?;
             if let Some(dir) = &s.initrd.measure_dir {
-                config(v.tree(Path::new(dir)))?;
+                let dir = Path::new(dir);
+                refuse("INITRD_CHECKSUM_MEASURE_DIR", dir, v.tree(dir))?;
             }
             self.command("ssh-keygen")?;
         }
@@ -210,7 +293,7 @@ impl SystemBackend {
 
 impl Backend for SystemBackend {
     fn probe(&mut self, config: &TrustedConfig) -> Result<Outcome, Failure> {
-        let mut ctx = self.prepare(config, Mode::Status, false, false)?;
+        let Prepared { mut ctx, _copy } = self.prepare(config, Mode::Status, false, false)?;
         let baseline = ctx.s.initrd.file.is_some();
         let report = ctx.status(true).map_err(|e| failure_of(&e))?;
         let (state, integrity) = from_report(&report.state, report.unlockable, baseline);
@@ -228,7 +311,7 @@ impl Backend for SystemBackend {
     }
 
     fn unlock(&mut self, config: &TrustedConfig, force: bool) -> Result<Outcome, Failure> {
-        let mut ctx = self.prepare(config, Mode::Run, force, true)?;
+        let Prepared { mut ctx, _copy } = self.prepare(config, Mode::Run, force, true)?;
         let baseline = ctx.s.initrd.file.is_some();
         let pinned = ctx.s.has_initrd_host_keys();
         if !force && !(baseline && pinned) {
@@ -265,6 +348,16 @@ impl Backend for SystemBackend {
             Err(Failure::Operation)
         }
     }
+}
+
+/// A path the configuration names that the helper will not use. Why goes to
+/// the helper's own log (the journal, for whoever administers it), never to
+/// the caller, which only learns that the configuration was refused.
+fn refuse<T>(what: &str, path: &Path, result: Result<T, TrustError>) -> Result<T, Failure> {
+    result.map_err(|e| {
+        eprintln!("helper: refused {what} {}: {e}", path.display());
+        Failure::Config
+    })
 }
 
 fn failure_of(error: &anyhow::Error) -> Failure {
@@ -377,7 +470,12 @@ fn identifiers(s: &Settings) -> Result<(), Failure> {
     ];
     let ok = hosts.into_iter().flatten().all(|h| plain(h, HOST_EXTRA))
         && users.into_iter().flatten().all(|u| plain(u, USER_EXTRA));
-    if ok { Ok(()) } else { Err(Failure::Config) }
+    if ok {
+        Ok(())
+    } else {
+        eprintln!("helper: refused a host or user name that is not a plain name");
+        Err(Failure::Config)
+    }
 }
 
 /// Reduce the environment of the privileged process to what
@@ -1108,6 +1206,82 @@ exit 0
         assert_eq!(scene.run(PROBE).first()["status"], "ok");
         scene.chmod("keys/ssh_key", 0o666);
         assert_eq!(scene.run(PROBE).code(), "untrusted_config");
+    }
+
+    fn require_signature(scene: &Scene) {
+        scene.config(&[], &["INITRD_CHECKSUM_REQUIRE_SIGNATURE=1".to_string()]);
+    }
+
+    /// Paths below the scratch directory that the scene's commands were given.
+    fn scratch_paths(scene: &Scene, log: &str) -> Vec<String> {
+        let scratch = scene.p("scratch").display().to_string();
+        scene
+            .log(log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with(&scratch))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn a_signed_baseline_is_checked_from_a_private_copy() {
+        let scene = Scene::new();
+        require_signature(&scene);
+        scene.put("keys/baseline.sig", "sig\n", 0o644);
+        let run = scene.run(UNLOCK);
+        assert_eq!(run.first()["data"]["unlocked"], true, "{}", run.raw);
+        assert_eq!(run.first()["data"]["checks"]["signature_required"], true);
+
+        // Both the signature check and the comparison used the copy, never
+        // the path its owner could swap.
+        let original = scene.p("keys/baseline").display().to_string();
+        for log in ["keygen.argv", "checksum.argv"] {
+            assert!(!scene.log(log).unwrap().contains(&original), "{log}");
+        }
+        let sig = scratch_paths(&scene, "keygen.argv");
+        assert!(
+            sig.len() == 1 && sig[0].ends_with("/checksum.sig"),
+            "{sig:?}"
+        );
+        let diff = scratch_paths(&scene, "checksum.argv");
+        assert!(
+            diff.len() == 1 && diff[0].ends_with("/checksum"),
+            "{diff:?}"
+        );
+        // And the copy is gone afterwards.
+        let left: Vec<_> = fs::read_dir(scene.p("scratch"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().starts_with("baseline."))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_signed_baseline_without_its_signature_fails_the_check() {
+        let scene = Scene::new();
+        require_signature(&scene);
+        let run = scene.run(PROBE);
+        assert_eq!(
+            run.first()["data"]["state"],
+            "checksum-failed",
+            "{}",
+            run.raw
+        );
+        assert!(scene.log("checksum.argv").is_none());
+    }
+
+    #[test]
+    fn a_signed_baseline_is_not_read_through_a_link() {
+        let scene = Scene::new();
+        require_signature(&scene);
+        scene.put("keys/baseline.sig", "sig\n", 0o644);
+        fs::remove_file(scene.p("keys/baseline")).unwrap();
+        symlink(scene.p("keys/passphrase"), scene.p("keys/baseline")).unwrap();
+        let run = scene.run(UNLOCK);
+        assert_eq!(run.code(), "untrusted_config");
+        assert!(scene.ran_nothing());
     }
 
     #[test]

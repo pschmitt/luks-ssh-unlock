@@ -78,14 +78,22 @@ fn worker(spec: Spec, client: Client, log: Logger, rx: Receiver<Cmd>, tx: Sender
                             last_state = Some(now);
                             let _ = tx.send(Msg::Report(idx, Box::new(report)));
                         }
-                        None => log.error(ClientError::Protocol.message()),
+                        None => {
+                            let text = ClientError::Protocol.message();
+                            log.error(text);
+                            let _ = tx.send(Msg::CheckFailed(idx, text.to_string()));
+                        }
                     },
                     Err(e) => {
                         // A repeated failure is logged once, like a state.
-                        let text = e.message().to_string();
+                        let mut text = e.message().to_string();
+                        if matches!(e, ClientError::UntrustedConfig) {
+                            text.push_str(" (journalctl -t luks-ssh-unlock says why)");
+                        }
                         if manual || last_state.as_deref() != Some(text.as_str()) {
                             log.error(format!("Status check failed: {text}"));
                         }
+                        let _ = tx.send(Msg::CheckFailed(idx, text.clone()));
                         last_state = Some(text);
                     }
                 }

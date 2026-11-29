@@ -703,6 +703,12 @@ pub struct Vetter {
     root: OwnedFd,
 }
 
+/// What [`Vetter::received`] read: the contents and when they were written.
+pub struct Received {
+    pub data: Vec<u8>,
+    pub modified: std::time::SystemTime,
+}
+
 impl Vetter {
     /// Trusting `uid` (and root). Root in production.
     pub fn new(uid: u32) -> Result<Self, TrustError> {
@@ -736,6 +742,77 @@ impl Vetter {
             Err(TrustError::NotFound) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// A file that another account delivers into a directory of its own, such
+    /// as the baseline a target pushes to its receiver account, read once.
+    ///
+    /// The path down to that directory is vetted as usual. The directory and
+    /// the file may belong to anyone, but neither may be a link or writable
+    /// by group or others, and the file must be a regular one of at most
+    /// `max` bytes. The contents are not trusted: the caller authenticates
+    /// them (a signature) and acts on the copy returned here, never on the
+    /// path, which its owner can change at any time. `None` when there is no
+    /// such file.
+    pub fn received(&self, path: &Path, max: u64) -> Result<Option<Received>, TrustError> {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(invalid("no file named"));
+        };
+        let (Some(outer), Some(dir_name)) = (dir.parent(), dir.file_name()) else {
+            return Err(invalid("no directory named"));
+        };
+        let Found::Dir(outer) = self.lookup(outer, Want::Dir)? else {
+            return Err(invalid("a file where a directory is expected"));
+        };
+        let not_found = |e: io::Error| match TrustError::from(e) {
+            TrustError::NotFound => Ok(None),
+            e => Err(e),
+        };
+        let dir_name = cstring(dir_name)?;
+        let st = match fstatat_nofollow(&outer, &dir_name) {
+            Ok(st) => st,
+            Err(e) => return not_found(e),
+        };
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {}
+            libc::S_IFLNK => return Err(untrusted("symbolic link where none is allowed")),
+            _ => return Err(invalid("not a directory")),
+        }
+        let dir = openat(&outer, &dir_name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let opened = fstat(&dir)?;
+        if !same_inode(&st, &opened) {
+            return Err(untrusted(CHANGED));
+        }
+        if opened.st_mode & 0o022 != 0 {
+            return Err(untrusted("directory is writable by group or others"));
+        }
+        // O_NONBLOCK: never hang on a FIFO.
+        let file = match openat(&dir, &cstring(name)?, libc::O_RDONLY | libc::O_NONBLOCK) {
+            Ok(fd) => fd,
+            Err(e) => return not_found(e),
+        };
+        let st = fstat(&file)?;
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(invalid("not a regular file"));
+        }
+        if st.st_mode & 0o022 != 0 {
+            return Err(untrusted("file is writable by group or others"));
+        }
+        if st.st_size < 0 || st.st_size as u64 > max {
+            return Err(invalid("file is too large"));
+        }
+        let mut data = Vec::new();
+        File::from(file).take(max + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > max {
+            return Err(invalid("file is too large"));
+        }
+        let modified = std::time::UNIX_EPOCH
+            .checked_add(std::time::Duration::new(
+                u64::try_from(st.st_mtime).unwrap_or(0),
+                u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+            ))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        Ok(Some(Received { data, modified }))
     }
 
     /// A directory nobody but a trusted user can modify.
@@ -1321,6 +1398,75 @@ mod tests {
         assert!(!v.optional_file(&d.join("missing")).unwrap());
         assert!(v.optional_file(&d.join("ok")).unwrap());
         assert!(v.optional_file(&d.join("open")).is_err());
+    }
+
+    #[test]
+    fn a_received_file_is_read_once_without_following_links() {
+        let t = tmp();
+        let outer = t.path().join("host");
+        let inbox = outer.join("inbox");
+        mkdir(&inbox, 0o755);
+        write(&inbox.join("checksum"), "baseline\n", 0o644);
+        let v = vetter();
+
+        let got = v.received(&inbox.join("checksum"), 64).unwrap().unwrap();
+        assert_eq!(got.data, b"baseline\n");
+        let mtime = std::fs::metadata(inbox.join("checksum"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(got.modified, mtime);
+
+        assert!(v.received(&inbox.join("missing"), 64).unwrap().is_none());
+        assert!(
+            v.received(&outer.join("gone/checksum"), 64)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            v.received(&inbox.join("checksum"), 4),
+            Err(TrustError::Invalid(_))
+        ));
+
+        // A link, for the file or for its directory, is never followed.
+        write(&t.path().join("secret"), "s\n", 0o600);
+        symlink(t.path().join("secret"), inbox.join("link")).unwrap();
+        assert!(matches!(
+            v.received(&inbox.join("link"), 64),
+            Err(TrustError::Untrusted(_))
+        ));
+        symlink(&inbox, outer.join("via")).unwrap();
+        assert!(matches!(
+            v.received(&outer.join("via/checksum"), 64),
+            Err(TrustError::Untrusted(_))
+        ));
+
+        // Writable by others, the file or the directory, is refused.
+        write(&inbox.join("open"), "x", 0o666);
+        assert!(matches!(
+            v.received(&inbox.join("open"), 64),
+            Err(TrustError::Untrusted(_))
+        ));
+        mkdir(&outer.join("shared"), 0o777);
+        write(&outer.join("shared/checksum"), "x", 0o644);
+        assert!(matches!(
+            v.received(&outer.join("shared/checksum"), 64),
+            Err(TrustError::Untrusted(_))
+        ));
+        assert!(v.received(&inbox, 64).is_err());
+    }
+
+    #[test]
+    fn a_received_file_still_needs_a_trusted_path_to_its_directory() {
+        let t = tmp();
+        let outer = t.path().join("host");
+        mkdir(&outer.join("inbox"), 0o755);
+        write(&outer.join("inbox/checksum"), "x", 0o644);
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            vetter().received(&outer.join("inbox/checksum"), 64),
+            Err(TrustError::Untrusted(_))
+        ));
     }
 
     #[test]

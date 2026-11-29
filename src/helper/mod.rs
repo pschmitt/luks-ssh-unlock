@@ -208,6 +208,7 @@ fn list_entry(root: &TrustedRoot, target: &Target) -> serde_json::Value {
 /// A configuration problem, as a fixed message: the text of a [`TrustError`]
 /// is for the log of whoever runs the helper, not for the caller.
 fn trust_error(id: u64, e: &TrustError) -> Response {
+    eprintln!("helper: configuration refused: {e}");
     match e {
         TrustError::NotFound => {
             Response::error(Some(id), ErrorCode::UnknownTarget, "no such target")

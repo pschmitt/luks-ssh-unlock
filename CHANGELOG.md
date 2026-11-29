@@ -9,6 +9,17 @@ options and the container interface are compatible.
 
 ### New
 
+- The privileged helper accepts a baseline that a checksum push receiver
+  owns when `INITRD_CHECKSUM_REQUIRE_SIGNATURE` is set: it reads the baseline
+  and its signature once into a private copy and verifies and compares that
+  copy. Before, every helper-backed check of such a target was refused
+  (`UntrustedConfig`). The helper's journal now names the path it refused and
+  why.
+
+- `tui`: a failed status check shows as `✖ check failed` (with the reason in
+  the details) instead of an endless `checking`, and a dim state stays
+  readable on the switcher's highlighted row.
+
 - Checksum receiver logins avoid creating transient user sessions that can
   interfere with a NixOS switch.
 
