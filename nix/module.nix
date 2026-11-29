@@ -926,39 +926,41 @@ in
       defaultText = literalExpression "the luks-ssh-unlock flake's package";
       description = "luks-ssh-unlock package to run.";
     };
-    tui.extraCommands = mkOption {
-      type = types.listOf types.str;
-      default = [ ];
-      description = ''
-        Commands whose output the dashboard (`luks-ssh-unlock tui`) shows for
-        the selected target, in an extra pane below the activity. Each is
-        `[LABEL=]COMMAND`, run with `sh -c`; `{host}` and `{name}` are replaced
-        by the target's host and name. Written to
-        `/etc/luks-ssh-unlock/tui-commands`.
-      '';
-      example = literalExpression ''[ "console=zsh -lc 'zhj openstack::console-log {host}'" ]'';
-    };
-    tui.consoleConfigFile = mkOption {
-      type = types.str;
-      default = "/etc/console/config.toml";
-      description = "Runtime configuration file for shared named consoles.";
-    };
-    tui.defaultView = mkOption {
-      type = types.nullOr (
-        types.enum [
-          "serialConsole"
-          "console"
-          "vnc"
-        ]
-      );
-      default = null;
-      example = "console";
-      description = ''
-        The view the dashboard shows first for a target that has it: its text
-        `serialConsole` or its graphical `console` (`vnc` is an alias for the
-        latter). `null` keeps the order of the extra commands. Each instance can
-        override it with `defaultView`.
-      '';
+    tui = {
+      extraCommands = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = ''
+          Commands whose output the dashboard (`luks-ssh-unlock tui`) shows for
+          the selected target, in an extra pane below the activity. Each is
+          `[LABEL=]COMMAND`, run with `sh -c`; `{host}` and `{name}` are replaced
+          by the target's host and name. Written to
+          `/etc/luks-ssh-unlock/tui-commands`.
+        '';
+        example = literalExpression ''[ "console=zsh -lc 'zhj openstack::console-log {host}'" ]'';
+      };
+      consoleConfigFile = mkOption {
+        type = types.str;
+        default = "/etc/console/config.toml";
+        description = "Runtime configuration file for shared named consoles.";
+      };
+      defaultView = mkOption {
+        type = types.nullOr (
+          types.enum [
+            "serialConsole"
+            "console"
+            "vnc"
+          ]
+        );
+        default = null;
+        example = "console";
+        description = ''
+          The view the dashboard shows first for a target that has it: its text
+          `serialConsole` or its graphical `console` (`vnc` is an alias for the
+          latter). `null` keeps the order of the extra commands. Each instance can
+          override it with `defaultView`.
+        '';
+      };
     };
     activationScript = {
       enable = mkEnableOption "Generate initrd checksum and metadata during activation";
