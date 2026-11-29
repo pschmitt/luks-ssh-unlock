@@ -10,19 +10,13 @@ mod elevate;
 mod helper;
 mod log;
 mod notify;
-mod oci;
-mod openstack;
-mod pikvm;
 mod probe;
 mod process;
-mod progress;
 mod settings;
 mod status;
 mod timestamp;
 mod tui;
 mod unlock;
-mod vnc;
-mod vnc_graphics;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -134,6 +128,15 @@ enum HelperPolicy {
 
 #[derive(Subcommand, Debug)]
 enum ConsoleProvider {
+    /// Open a named text view from a shared console configuration.
+    #[command(hide = true)]
+    Named {
+        name: String,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        view: console_core::ViewKind,
+    },
     /// Connect to an OpenStack serial console
     Openstack(console::OpenstackSerialArgs),
     /// Connect to an Oracle Cloud Infrastructure serial console
@@ -275,6 +278,15 @@ fn real_main() -> Result<bool> {
             Ok(true)
         }
         Cmd::Console {
+            provider: ConsoleProvider::Named { name, config, view },
+        } => {
+            let code = console::run_named(&config, &name, view)?;
+            if code != 0 {
+                bail!(Exit(code, "Console ended unsuccessfully".into()));
+            }
+            Ok(true)
+        }
+        Cmd::Console {
             provider:
                 ConsoleProvider::Oci {
                     instance,
@@ -288,9 +300,8 @@ fn real_main() -> Result<bool> {
                 },
         } => {
             // A restart from the dashboard (Ctrl+R) always makes room.
-            let forced =
-                std::env::var_os("LUKS_SSH_UNLOCK_OCI_CLOSE_OTHERS").is_some_and(|v| v == "1");
-            let code = oci::run(&oci::Options {
+            let forced = console::force_close_others();
+            let code = console_core::oci::run(&console_core::oci::Options {
                 instance,
                 identity,
                 config_file,

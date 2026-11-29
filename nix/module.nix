@@ -462,6 +462,16 @@ in
           };
         }
       ) (filterAttrs (_: instance: instance.console != null) cfg.instances))
+      // (mapAttrs' (
+        name: instance:
+        nameValuePair "luks-ssh-unlock/${name}.console-name.json" {
+          text = builtins.toJSON {
+            name = instance.consoleName;
+            config = cfg.tui.consoleConfigFile;
+            default = instance.defaultView;
+          };
+        }
+      ) (filterAttrs (_: instance: instance.consoleName != null) cfg.instances))
       // optionalAttrs (cfg.tui.extraCommands != [ ]) {
         "luks-ssh-unlock/tui-commands".text = concatStringsSep "\n" cfg.tui.extraCommands + "\n";
       };
@@ -479,181 +489,191 @@ in
       ) cfg.instances
     );
 
-    assertions =
-      (mapAttrsToList (name: instance: {
+    assertions = [
+      {
+        assertion = hasPrefix "/" cfg.tui.consoleConfigFile;
+        message = "services.luks-ssh-unlock.tui.consoleConfigFile must be an absolute runtime path.";
+      }
+    ]
+    ++ mapAttrsToList (name: instance: {
+      assertion =
+        instance.consoleName == null || (instance.console == null && instance.serialConsole == null);
+      message = "services.luks-ssh-unlock.instances.${name}.consoleName cannot be combined with console or serialConsole.";
+    }) cfg.instances
+    ++ (mapAttrsToList (name: instance: {
+      assertion =
+        instance.initrdCheck.dir != null
+        && (
+          instance.initrdCheck.pushReceiver.authorizedKeys != [ ]
+          || instance.initrdCheck.pushReceiver.authorizedKeysFile != null
+        )
+        && !(
+          instance.initrdCheck.pushReceiver.authorizedKeys != [ ]
+          && instance.initrdCheck.pushReceiver.authorizedKeysFile != null
+        )
+        && (
+          instance.initrdCheck.pushReceiver.authorizedKeysFile == null
+          || builtins.match "/[^[:space:]#%]+" instance.initrdCheck.pushReceiver.authorizedKeysFile != null
+        )
+        &&
+          builtins.match "(luks-ssh-unlock-push-[a-z0-9_-]{1,11}|luks-push-[a-z0-9_-]{1,22})" (
+            receiverUser instance
+          ) != null
+        && builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" instance.hostname != null
+        && instance.hostname != "."
+        && instance.hostname != "..";
+      message = "services.luks-ssh-unlock.instances.${name}.initrdCheck.pushReceiver needs a safe username, hostname, checksum directory and at least one authorized key";
+    }) receivers)
+    ++ [
+      {
         assertion =
-          instance.initrdCheck.dir != null
-          && (
-            instance.initrdCheck.pushReceiver.authorizedKeys != [ ]
-            || instance.initrdCheck.pushReceiver.authorizedKeysFile != null
-          )
-          && !(
-            instance.initrdCheck.pushReceiver.authorizedKeys != [ ]
-            && instance.initrdCheck.pushReceiver.authorizedKeysFile != null
-          )
-          && (
-            instance.initrdCheck.pushReceiver.authorizedKeysFile == null
-            || builtins.match "/[^[:space:]#%]+" instance.initrdCheck.pushReceiver.authorizedKeysFile != null
-          )
-          &&
-            builtins.match "(luks-ssh-unlock-push-[a-z0-9_-]{1,11}|luks-push-[a-z0-9_-]{1,22})" (
-              receiverUser instance
-            ) != null
-          && builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" instance.hostname != null
-          && instance.hostname != "."
-          && instance.hostname != "..";
-        message = "services.luks-ssh-unlock.instances.${name}.initrdCheck.pushReceiver needs a safe username, hostname, checksum directory and at least one authorized key";
-      }) receivers)
-      ++ [
-        {
-          assertion =
-            !cfg.activationScript.push.enable
-            || cfg.activationScript.push.controllers != [ ]
-            || cfg.activationScript.push.host != "";
-          message = "Checksum push requires a controller host";
-        }
-        {
-          assertion =
-            length (unique (mapAttrsToList (_: receiverUser) receivers)) == length (attrNames receivers);
-          message = "Each initrd checksum push receiver needs a distinct user";
-        }
-        {
-          assertion =
-            length (
-              unique (
-                mapAttrsToList (_: instance: "${toString instance.initrdCheck.dir}/${instance.hostname}") receivers
-              )
-            ) == length (attrNames receivers);
-          message = "Each initrd checksum push receiver needs a distinct baseline directory";
-        }
-      ]
-      ++ (mapAttrsToList (name: instance: {
-        assertion = !(instance.sshKnownHosts != "" && instance.sshKnownHostsFile != null);
-        message = "services.luks-ssh-unlocker.instances.${name} cannot set both sshKnownHosts and sshKnownHostsFile";
-      }) cfg.instances)
-      ++ (mapAttrsToList (name: instance: {
-        assertion = !(instance.initrdKnownHosts != "" && instance.initrdKnownHostsFile != null);
-        message = "services.luks-ssh-unlocker.instances.${name} cannot set both initrdKnownHosts and initrdKnownHostsFile";
-      }) cfg.instances)
-      ++ (mapAttrsToList (name: instance: {
-        assertion = !(instance.notifications.apprise.enable && !instance.notifications.enable);
-        message = "services.luks-ssh-unlocker.instances.${name} cannot enable notifications.apprise when notifications.enable is false";
-      }) cfg.instances)
-      ++ (mapAttrsToList (name: instance: {
-        assertion = !(instance.notifications.mail.enable && !instance.notifications.enable);
-        message = "services.luks-ssh-unlocker.instances.${name} cannot enable notifications.mail when notifications.enable is false";
-      }) cfg.instances)
-      ++ (mapAttrsToList (name: instance: {
+          !cfg.activationScript.push.enable
+          || cfg.activationScript.push.controllers != [ ]
+          || cfg.activationScript.push.host != "";
+        message = "Checksum push requires a controller host";
+      }
+      {
         assertion =
-          !(
-            instance.initrdCheck.enable
-            && instance.initrdCheck.requireSignature
-            && instance.initrdCheck.dir == null
-          );
-        message = ''
-          services.luks-ssh-unlocker.instances.${name} sets initrdCheck.requireSignature
-          without initrdCheck.dir. fetch_initrd_checksum() only refreshes the signed
-          baseline when INITRD_CHECKSUM_DIR is set (via initrdCheck.dir); without it, no
-          baseline is ever fetched and, with requireSignature enabled, every unlock
-          attempt is silently skipped forever ("file not readable"). Set initrdCheck.dir
-          to the directory checksum snapshots should be cached under (a per-hostname
-          subdirectory is created automatically).
-        '';
-      }) cfg.instances)
-      ++ (mapAttrsToList (name: instance: {
+          length (unique (mapAttrsToList (_: receiverUser) receivers)) == length (attrNames receivers);
+        message = "Each initrd checksum push receiver needs a distinct user";
+      }
+      {
         assertion =
-          !instance.dhcpListener.enable
-          || (instance.dhcpListener.interface != "" && instance.dhcpListener.clientHostname != "");
-        message = ''
-          services.luks-ssh-unlock.instances.${name}.dhcpListener.enable requires
-          both interface and clientHostname.
-        '';
-      }) cfg.instances)
-      ++ (mapAttrsToList (name: instance: {
-        assertion =
-          instance.console == null
-          || instance.console.passwordFile == null
-          || (
-            hasPrefix "/" instance.console.passwordFile
-            && !hasPrefix builtins.storeDir instance.console.passwordFile
-          );
-        message = ''
-          services.luks-ssh-unlock.instances.${name}.console.passwordFile must be an absolute
-          runtime path outside the Nix store (the store is world-readable).
-        '';
-      }) cfg.instances)
-      ++ (mapAttrsToList (name: instance: {
-        assertion =
-          instance.console == null
-          || instance.console.type != "pikvm"
-          || (
-            instance.console.url != null
-            && hasPrefix "https://" instance.console.url
-            && instance.console.passwordFile != null
-            && (instance.console.switchOutput == null) == (instance.console.switchInput == null)
-            && !(instance.console.tlsFingerprint != null && instance.console.caFile != null)
-          );
-        message = ''
-          services.luks-ssh-unlock.instances.${name}.console (type pikvm) needs an
-          https:// url and a passwordFile; switchOutput and switchInput go together,
-          and tlsFingerprint and caFile exclude each other.
-        '';
-      }) cfg.instances)
-      ++ (mapAttrsToList (name: instance: {
-        assertion =
-          instance.console == null
-          || instance.console.type != "vnc"
-          || instance.console.allowRemote
-          || instance.console.host == "127.0.0.1"
-          || instance.console.host == "::1"
-          || instance.console.host == "localhost";
-        message = ''
-          services.luks-ssh-unlock.instances.${name}.console.host is not a loopback address:
-          raw VNC is not encrypted. Tunnel it to a loopback port, or set
-          console.allowRemote = true to accept the risk.
-        '';
-      }) cfg.instances)
-      ++ (mapAttrsToList (name: instance: {
-        assertion =
-          instance.console == null
-          || instance.console.type != "openstack"
-          || (
-            all (path: path == null || hasPrefix "/" path) [
-              instance.console.cloudsFile
-              instance.console.caFile
-              instance.console.openstackBin
-            ]
-            && (instance.console.cloudsFile == null || !hasPrefix builtins.storeDir instance.console.cloudsFile)
-          );
-        message = ''
-          services.luks-ssh-unlock.instances.${name}.console: cloudsFile, caFile and
-          openstackBin must be absolute paths, and cloudsFile (it holds
-          credentials) must be a runtime path outside the Nix store.
-        '';
-      }) cfg.instances)
-      ++ (mapAttrsToList (name: instance: {
-        assertion =
-          instance.console == null
-          || instance.console.type != "oci"
-          || (
-            all (path: path == null || hasPrefix "/" path) [
-              instance.console.configFile
-              instance.console.cliRcFile
-            ]
-            && (
-              instance.console.identity == null
-              || (
-                (hasPrefix "/" instance.console.identity || hasPrefix "~/" instance.console.identity)
-                && !hasPrefix builtins.storeDir instance.console.identity
-              )
+          length (
+            unique (
+              mapAttrsToList (_: instance: "${toString instance.initrdCheck.dir}/${instance.hostname}") receivers
             )
-          );
-        message = ''
-          services.luks-ssh-unlock.instances.${name}.console: configFile and cliRcFile
-          must be absolute paths, and identity (a private key) must be an
-          absolute or ~/ runtime path outside the Nix store.
-        '';
-      }) cfg.instances);
+          ) == length (attrNames receivers);
+        message = "Each initrd checksum push receiver needs a distinct baseline directory";
+      }
+    ]
+    ++ (mapAttrsToList (name: instance: {
+      assertion = !(instance.sshKnownHosts != "" && instance.sshKnownHostsFile != null);
+      message = "services.luks-ssh-unlocker.instances.${name} cannot set both sshKnownHosts and sshKnownHostsFile";
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion = !(instance.initrdKnownHosts != "" && instance.initrdKnownHostsFile != null);
+      message = "services.luks-ssh-unlocker.instances.${name} cannot set both initrdKnownHosts and initrdKnownHostsFile";
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion = !(instance.notifications.apprise.enable && !instance.notifications.enable);
+      message = "services.luks-ssh-unlocker.instances.${name} cannot enable notifications.apprise when notifications.enable is false";
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion = !(instance.notifications.mail.enable && !instance.notifications.enable);
+      message = "services.luks-ssh-unlocker.instances.${name} cannot enable notifications.mail when notifications.enable is false";
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion =
+        !(
+          instance.initrdCheck.enable
+          && instance.initrdCheck.requireSignature
+          && instance.initrdCheck.dir == null
+        );
+      message = ''
+        services.luks-ssh-unlocker.instances.${name} sets initrdCheck.requireSignature
+        without initrdCheck.dir. fetch_initrd_checksum() only refreshes the signed
+        baseline when INITRD_CHECKSUM_DIR is set (via initrdCheck.dir); without it, no
+        baseline is ever fetched and, with requireSignature enabled, every unlock
+        attempt is silently skipped forever ("file not readable"). Set initrdCheck.dir
+        to the directory checksum snapshots should be cached under (a per-hostname
+        subdirectory is created automatically).
+      '';
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion =
+        !instance.dhcpListener.enable
+        || (instance.dhcpListener.interface != "" && instance.dhcpListener.clientHostname != "");
+      message = ''
+        services.luks-ssh-unlock.instances.${name}.dhcpListener.enable requires
+        both interface and clientHostname.
+      '';
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion =
+        instance.console == null
+        || instance.console.passwordFile == null
+        || (
+          hasPrefix "/" instance.console.passwordFile
+          && !hasPrefix builtins.storeDir instance.console.passwordFile
+        );
+      message = ''
+        services.luks-ssh-unlock.instances.${name}.console.passwordFile must be an absolute
+        runtime path outside the Nix store (the store is world-readable).
+      '';
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion =
+        instance.console == null
+        || instance.console.type != "pikvm"
+        || (
+          instance.console.url != null
+          && hasPrefix "https://" instance.console.url
+          && instance.console.passwordFile != null
+          && (instance.console.switchOutput == null) == (instance.console.switchInput == null)
+          && !(instance.console.tlsFingerprint != null && instance.console.caFile != null)
+        );
+      message = ''
+        services.luks-ssh-unlock.instances.${name}.console (type pikvm) needs an
+        https:// url and a passwordFile; switchOutput and switchInput go together,
+        and tlsFingerprint and caFile exclude each other.
+      '';
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion =
+        instance.console == null
+        || instance.console.type != "vnc"
+        || instance.console.allowRemote
+        || instance.console.host == "127.0.0.1"
+        || instance.console.host == "::1"
+        || instance.console.host == "localhost";
+      message = ''
+        services.luks-ssh-unlock.instances.${name}.console.host is not a loopback address:
+        raw VNC is not encrypted. Tunnel it to a loopback port, or set
+        console.allowRemote = true to accept the risk.
+      '';
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion =
+        instance.console == null
+        || instance.console.type != "openstack"
+        || (
+          all (path: path == null || hasPrefix "/" path) [
+            instance.console.cloudsFile
+            instance.console.caFile
+            instance.console.openstackBin
+          ]
+          && (instance.console.cloudsFile == null || !hasPrefix builtins.storeDir instance.console.cloudsFile)
+        );
+      message = ''
+        services.luks-ssh-unlock.instances.${name}.console: cloudsFile, caFile and
+        openstackBin must be absolute paths, and cloudsFile (it holds
+        credentials) must be a runtime path outside the Nix store.
+      '';
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion =
+        instance.console == null
+        || instance.console.type != "oci"
+        || (
+          all (path: path == null || hasPrefix "/" path) [
+            instance.console.configFile
+            instance.console.cliRcFile
+          ]
+          && (
+            instance.console.identity == null
+            || (
+              (hasPrefix "/" instance.console.identity || hasPrefix "~/" instance.console.identity)
+              && !hasPrefix builtins.storeDir instance.console.identity
+            )
+          )
+        );
+      message = ''
+        services.luks-ssh-unlock.instances.${name}.console: configFile and cliRcFile
+        must be absolute paths, and identity (a private key) must be an
+        absolute or ~/ runtime path outside the Nix store.
+      '';
+    }) cfg.instances);
 
     systemd.services =
       if cfg.instances == { } then
@@ -917,6 +937,11 @@ in
         `/etc/luks-ssh-unlock/tui-commands`.
       '';
       example = literalExpression ''[ "console=zsh -lc 'zhj openstack::console-log {host}'" ]'';
+    };
+    tui.consoleConfigFile = mkOption {
+      type = types.str;
+      default = "/etc/console/config.toml";
+      description = "Runtime configuration file for shared named consoles.";
     };
     tui.defaultView = mkOption {
       type = types.nullOr (
@@ -1215,6 +1240,16 @@ in
               defaultText = literalExpression "config.services.luks-ssh-unlock.tui.defaultView";
               description = "The view the dashboard shows first for this target (see `tui.defaultView`).";
             };
+            consoleName = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = ''
+                Console name in the file selected by `tui.consoleConfigFile`.
+                Its views are available in the dashboard. Use this instead of
+                declaring separate `console` and `serialConsole` sidecars.
+              '';
+            };
+
             serialConsole = mkOption {
               type = types.nullOr (
                 types.submodule (

@@ -34,9 +34,11 @@ allow = [
 exceptions = [
     # This crate itself.
     { name = "luks-ssh-unlock", allow = ["GPL-3.0-only"] },
+    { name = "console-core", allow = ["GPL-3.0-only"] },
     { name = "ring", allow = ["OpenSSL", "MIT", "ISC"] },
 ]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = ["https://github.com/pschmitt/console"]

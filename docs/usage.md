@@ -159,6 +159,18 @@ ones, and an empty command (`console=`) removes that label for the target.
 This is how a host that is not an OpenStack VM gets a different console
 command, or none.
 
+When [console](https://github.com/pschmitt/console) is configured on the
+dashboard host, an instance can reuse a named entry and all its views.
+
+```nix
+services.luks-ssh-unlock.instances.web.consoleName = "web-1";
+```
+
+The dashboard reads `/etc/console/config.toml` by default. Set
+`services.luks-ssh-unlock.tui.consoleConfigFile` to use a different file.
+The order of the named console's views sets the initial view unless
+the instance has a `defaultView`.
+
 A target can instead specify a typed console in `<name>.console.json` next to
 its environment file. It replaces the `console` command from either the target
 or the common commands. The NixOS module writes this file from the instance's
@@ -247,7 +259,8 @@ configuration value, a key or a passphrase, and its error codes are coarse.
 
 Directly readable targets never use the helper, so their OCI and OpenStack
 consoles keep working with the user's own credentials. The provider and VNC
-sidecar files (`<name>.console.json`, `<name>.vnc.json`) are always read by
+sidecar files (`<name>.console.json`, `<name>.vnc.json`,
+`<name>.console-name.json`) are always read by
 the dashboard itself, as the user.
 
 ### Setup (NixOS)

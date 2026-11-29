@@ -33,12 +33,11 @@ use crate::daemon::State;
 use crate::log::{Level, LogLine, Logger};
 use crate::settings::{GlobalOpts, Settings, parse_env_file};
 use crate::status::{Report, Severity, TargetState};
-use crate::vnc_graphics::{self, Renderer};
+use console_core::progress::{TUI_ENV, scan};
+use console_core::viewer::{PaneOptions, Viewer, loading_screen};
 use jiff::Timestamp;
 
 mod helper_worker;
-mod viewer;
-mod vnc;
 
 const LOG_LINES: usize = 500;
 const EXTRA_LINES: usize = 2000;
@@ -60,7 +59,7 @@ pub struct ExtraCmd {
     /// A direct VNC endpoint, shown by the built-in viewer: no command runs
     /// (`command` is only a description), and the pane has the keyboard
     /// like an interactive console does.
-    pub vnc: Option<crate::console::VncEndpoint>,
+    pub vnc: Option<console_core::VncEndpoint>,
 }
 
 impl ExtraCmd {
@@ -153,8 +152,6 @@ struct ExtraOut {
     read_only: bool,
     /// The start of a progress sequence cut at the end of a chunk.
     progress_tail: Vec<u8>,
-    /// VNC panes: what the session last said (progress, or why it ended).
-    vnc_note: String,
     /// VNC panes: the keyboard toggle (`Ctrl+T`); the configured value until set.
     vnc_view_only: Option<bool>,
 }
@@ -170,77 +167,6 @@ struct ExtraRun {
     ended: Arc<AtomicBool>,
     /// The pseudo-terminal of an interactive command.
     pty: Option<Pty>,
-}
-
-/// Events and pixel bytes taken from a VNC session per turn of the loop.
-const VNC_EVENTS: usize = 64;
-const VNC_BYTES: usize = 8 << 20;
-/// How long the pane size has to hold still before the remote desktop is
-/// asked to follow it (only with `resizeRemote`).
-/// How long a tmux session gets to say whether it passes images through.
-const VNC_TMUX_PROBE: Duration = Duration::from_secs(2);
-const VNC_RESIZE_DELAY: Duration = Duration::from_millis(400);
-/// Smallest size worth asking a remote desktop for.
-const VNC_RESIZE_MIN: u16 = 160;
-
-/// The built-in VNC viewer's live session (at most one: the selected
-/// target's, in the active pane).
-struct VncRun {
-    t: usize,
-    c: usize,
-    session: vnc::Session,
-    /// The first pixels have arrived: the image can be drawn.
-    framed: bool,
-    layout: Option<crate::vnc::ScreenLayout>,
-    /// Pointer buttons held on the remote desktop, and where it is.
-    buttons: u8,
-    pointer: (u16, u16),
-    /// The pane size wanted by the remote desktop, and since when; the last
-    /// size that was asked for.
-    resize: Option<((u16, u16), Instant)>,
-    resized: Option<(u16, u16)>,
-    /// The guest's keyboard layout, and whether the server takes scancodes
-    /// (keys then go as the guest's layout types them).
-    keymap: crate::vnc::keymap::Layout,
-    scancodes: bool,
-    /// When the session was started, for the loading screen.
-    started: Instant,
-}
-
-/// Everything the VNC viewer keeps between frames.
-#[derive(Default)]
-struct VncState {
-    run: Option<VncRun>,
-    /// Terminal graphics were looked for since the viewer last (re)started.
-    checked: bool,
-    /// When the terminal was first asked about graphics (inside tmux that is
-    /// answered by a background thread, a moment later).
-    probing: Option<Instant>,
-    /// What was found, or why the viewer cannot draw.
-    transport: Option<vnc_graphics::Transport>,
-    problem: Option<String>,
-    renderer: Option<Renderer>,
-    /// A renderer that was let go of, whose images are deleted at the next draw.
-    retired: Option<Renderer>,
-    /// The inside of the pane the image goes in; set while drawing a frame, and
-    /// only when the image is to be seen.
-    area: Option<Rect>,
-    /// The image is drawn with Unicode placeholders (tmux), not placed.
-    placeholders: bool,
-    /// Drawing waits for the rate limit.
-    more: bool,
-}
-
-impl VncState {
-    /// Let go of the renderer; its images go away at the next draw.
-    fn retire(&mut self) {
-        if let Some(r) = self.renderer.take() {
-            self.retired = Some(r);
-        }
-        self.area = None;
-        self.placeholders = false;
-        self.more = false;
-    }
 }
 
 fn shell_quote(s: &str) -> String {
@@ -361,19 +287,18 @@ fn extra_shell(command: &str, (name, host): (&str, &str), console: bool) -> Comm
         "-c",
         r#"exec 2>&1
 if [ -n "$2" ]; then
-  exec sudo -n -H -u "$2" -- env "LUKS_SSH_UNLOCK_NAME=$3" "LUKS_SSH_UNLOCK_HOST=$4" "LUKS_SSH_UNLOCK_TUI=$5" sh -c "$1"
+  exec sudo -n -H -u "$2" -- env "LUKS_SSH_UNLOCK_NAME=$3" "LUKS_SSH_UNLOCK_HOST=$4" "${6}=$5" sh -c "$1"
 fi
-LUKS_SSH_UNLOCK_NAME=$3 LUKS_SSH_UNLOCK_HOST=$4 LUKS_SSH_UNLOCK_TUI=$5
-export LUKS_SSH_UNLOCK_NAME LUKS_SSH_UNLOCK_HOST LUKS_SSH_UNLOCK_TUI
+LUKS_SSH_UNLOCK_NAME=$3 LUKS_SSH_UNLOCK_HOST=$4
+export LUKS_SSH_UNLOCK_NAME LUKS_SSH_UNLOCK_HOST "$6=$5"
 exec sh -c "$1""#,
         "sh",
         &script,
         &user,
         name,
         host,
-        // Our own console commands report their progress to the dashboard
-        // (crate::progress) when they run on its terminal.
         if console { "1" } else { "" },
+        TUI_ENV,
     ]);
     cmd
 }
@@ -919,10 +844,18 @@ pub fn discover(files: &[PathBuf]) -> Result<Vec<Source>> {
             // directory is closed to the user are simply absent.
             let lenient = matches!(privileged, Privileged::Always(_));
             let mut extras = read_extras(&p.with_extension("tui-commands"));
+            let named = match crate::console::read_named(&p.with_extension("console-name.json")) {
+                Ok(views) => views,
+                Err(e) if lenient && permission_denied(&e) => Vec::new(),
+                Err(e) => return Err(e),
+            };
             let console = crate::console::read(&p.with_extension("console.json"), &name);
             let vnc = crate::console::read_vnc(&p.with_extension("vnc.json"), &name);
             let mut default_view = None;
-            for sidecar in [console, vnc] {
+            for sidecar in [console, vnc]
+                .into_iter()
+                .chain(named.into_iter().map(|view| Ok(Some(view))))
+            {
                 match sidecar {
                     Ok(Some((extra, default))) => {
                         if default {
@@ -1170,7 +1103,7 @@ struct App {
     /// Height of the extra pane, in percent of the space it shares with the activity.
     extra_pct: u16,
     /// The built-in VNC viewer.
-    vnc: VncState,
+    viewer: Option<((usize, usize), Viewer)>,
     msg_tx: Sender<Msg>,
 }
 
@@ -1657,7 +1590,7 @@ pub fn run(
         force_reload: false,
         rage_quit: false,
         extra_pct: 80,
-        vnc: VncState::default(),
+        viewer: None,
         msg_tx: tx,
     };
     let mut terminal = ratatui::init();
@@ -1875,10 +1808,9 @@ impl App {
             self.stop_extra(false);
         }
         if self
-            .vnc
-            .run
+            .viewer
             .as_ref()
-            .is_some_and(|r| Some((r.t, r.c)) != want)
+            .is_some_and(|(owner, _)| Some(*owner) != want)
         {
             self.stop_vnc();
         }
@@ -1966,6 +1898,138 @@ impl App {
                 slot.finished_at = Some(Instant::now());
             }
         }
+    }
+
+    fn prepare_viewer(&mut self, owner: (usize, usize)) {
+        if self
+            .viewer
+            .as_ref()
+            .is_some_and(|(active, _)| *active == owner)
+        {
+            return;
+        }
+        self.stop_vnc();
+        let (t, c) = owner;
+        if let Some(mut endpoint) = self.targets[t].cmds[c].vnc.clone() {
+            if let Some(view_only) = self.targets[t].extra[c].vnc_view_only {
+                endpoint.view_only = view_only;
+            }
+            self.viewer = Some((owner, Viewer::new(endpoint)));
+        }
+    }
+
+    fn fetch_vnc(&mut self, t: usize, c: usize) {
+        if self.targets[t].extra[c].finished_at.is_some() {
+            return;
+        }
+        self.prepare_viewer((t, c));
+        if let Some((_, viewer)) = &mut self.viewer {
+            viewer.start();
+        }
+    }
+
+    fn pump_vnc(&mut self) {
+        if let Some(((t, c), viewer)) = &mut self.viewer {
+            viewer.pump();
+            let slot = &mut self.targets[*t].extra[*c];
+            slot.running = viewer.running();
+            if viewer.ended().is_some() {
+                slot.finished_at.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
+    fn stop_vnc(&mut self) {
+        if let Some(((t, c), mut viewer)) = self.viewer.take() {
+            viewer.shutdown(false);
+            let slot = &mut self.targets[t].extra[c];
+            slot.running = false;
+            slot.finished_at = None;
+        }
+    }
+
+    fn restart_vnc(&mut self) {
+        let Some((t, c)) = self.console_cmd() else {
+            return;
+        };
+        self.prepare_viewer((t, c));
+        if let Some((_, viewer)) = &mut self.viewer {
+            self.targets[t].extra[c].finished_at = None;
+            viewer.restart();
+        }
+    }
+
+    fn poll_ms(&self) -> u64 {
+        self.viewer
+            .as_ref()
+            .map_or(if self.console_live() { 15 } else { 150 }, |(_, viewer)| {
+                viewer.poll_ms()
+            })
+    }
+
+    fn shutdown_vnc(&mut self) {
+        self.stop_vnc();
+        if !self.rage_quit {
+            console_core::viewer::session::wait_oci_closed(Duration::from_secs(4));
+        }
+    }
+
+    fn vnc_view_only(&self, t: usize, c: usize) -> bool {
+        self.targets[t].cmds[c]
+            .vnc
+            .as_ref()
+            .is_some_and(|endpoint| {
+                endpoint.read_only
+                    || self.targets[t].extra[c]
+                        .vnc_view_only
+                        .unwrap_or(endpoint.view_only)
+            })
+    }
+
+    fn vnc_obscured(&self) -> bool {
+        self.confirm.is_some() || self.help || self.info || self.filtering
+    }
+
+    fn draw_vnc_image(&mut self) {
+        if let Some((_, viewer)) = &mut self.viewer {
+            viewer.draw_image();
+        }
+    }
+
+    fn vnc_resized(&mut self) {
+        if let Some((_, viewer)) = &mut self.viewer {
+            viewer.resized();
+        }
+    }
+
+    fn vnc_release(&mut self) {
+        if let Some((_, viewer)) = &mut self.viewer {
+            viewer.release();
+        }
+    }
+
+    fn vnc_mouse(&mut self, event: MouseEvent) -> bool {
+        if !self.console_captured() {
+            self.vnc_release();
+            return false;
+        }
+        self.viewer
+            .as_mut()
+            .is_some_and(|(_, viewer)| viewer.mouse(event))
+    }
+
+    fn vnc_send_key(&mut self, owner: (usize, usize), code: KeyCode, mods: KeyModifiers) {
+        if let Some((active, viewer)) = &mut self.viewer
+            && *active == owner
+        {
+            viewer.send_key(code, mods);
+        }
+    }
+
+    #[cfg(test)]
+    fn vnc_cmd(&self) -> Option<(usize, usize)> {
+        let (t, c) = self.console_cmd()?;
+        self.targets[t].cmds[c].vnc.is_some().then_some((t, c))
     }
 
     /// The selected target's console (`.0` target, `.1` command), if its
@@ -2074,9 +2138,10 @@ impl App {
         if vnc {
             // Ctrl+T: the keyboard goes to the desktop, or stays here.
             if code == KeyCode::Char('t') && mods.contains(KeyModifiers::CONTROL) {
-                let view_only = self.vnc_view_only(t, c);
-                self.targets[t].extra[c].vnc_view_only = Some(!view_only);
-                self.vnc_release();
+                self.prepare_viewer((t, c));
+                if let Some((_, viewer)) = &mut self.viewer {
+                    self.targets[t].extra[c].vnc_view_only = Some(viewer.toggle_view_only());
+                }
                 return true;
             }
             if mods.contains(KeyModifiers::SHIFT)
@@ -2188,7 +2253,7 @@ impl App {
                 if slot.run_id != run_id {
                     return;
                 }
-                let scan = crate::progress::scan(&mut slot.progress_tail, &data);
+                let scan = scan(&mut slot.progress_tail, &data);
                 if let Some(step) = scan.status
                     && let Some((current, _)) = slot.loading.as_mut()
                 {
@@ -2652,8 +2717,9 @@ impl App {
         self.hit.extra = Rect::default();
         self.hit.edge_extra = Rect::default();
         // The remote desktop's image is only drawn where a frame puts it.
-        self.vnc.area = None;
-        self.vnc.placeholders = false;
+        if let Some((_, viewer)) = &mut self.viewer {
+            viewer.hide_image();
+        }
         // Cells are about twice as tall as wide: below this the side-by-side
         // layout is cramped, so stack the panes instead.
         self.portrait = area.width < 80 || u32::from(area.width) * 2 < u32::from(area.height) * 3;
@@ -3309,7 +3375,19 @@ impl App {
         }
         title.push(' ');
         if cmd.vnc.is_some() {
-            self.draw_vnc_pane(f, area, (idx, c), title);
+            let opts = PaneOptions {
+                title: &title,
+                captured: self.console_captured(),
+                border: self.border(Focus::Extra),
+                obscured: self.vnc_obscured(),
+                fullscreen: self.extra_full,
+                detach_key: "Ctrl+]",
+                more_views: t.cmds.len() > 1,
+            };
+            self.prepare_viewer((idx, c));
+            if let Some((_, viewer)) = &mut self.viewer {
+                viewer.draw(f, area, &opts);
+            }
             return;
         }
         if slot.running
@@ -3319,7 +3397,7 @@ impl App {
             let block = pane().title(title).border_style(self.border(Focus::Extra));
             let inner = block.inner(area);
             f.render_widget(block, area);
-            let lines = viewer::loading_screen(
+            let lines = loading_screen(
                 "Opening the console",
                 step,
                 since.elapsed(),
@@ -3405,7 +3483,7 @@ impl App {
         {
             // Over the (still empty) screen, which already has the pane's size.
             f.render_widget(Clear, inner);
-            let lines = viewer::loading_screen(
+            let lines = loading_screen(
                 "Opening the console",
                 step,
                 since.elapsed(),
@@ -3651,7 +3729,7 @@ mod tests {
             force_reload: false,
             rage_quit: false,
             extra_pct: 80,
-            vnc: VncState::default(),
+            viewer: None,
             msg_tx: mpsc::channel().0,
         }
     }
@@ -4563,14 +4641,16 @@ mod tests {
         a.stop_extra(true);
     }
 
-    fn vnc_endpoint(view_only: bool) -> crate::console::VncEndpoint {
-        crate::console::VncEndpoint {
-            source: crate::console::VncSource::Direct(crate::console::DirectVnc {
+    fn vnc_endpoint(view_only: bool) -> console_core::VncEndpoint {
+        console_core::VncEndpoint {
+            source: console_core::VncSource::Direct(console_core::endpoint::DirectVnc {
                 host: "127.0.0.1".into(),
                 port: 5900,
                 allow_remote: false,
             }),
-            password_file: None,
+            password: None,
+            username: None,
+            read_only: false,
             view_only,
             quality: None,
             compression: None,
@@ -4580,7 +4660,7 @@ mod tests {
     }
 
     /// A dashboard whose only target has a VNC pane (and a second, plain
-    /// view), with terminal graphics ruled out: no session is ever started.
+    /// view). Drawing the pane alone does not start a remote session.
     fn vnc_app(view_only: bool) -> App {
         let mut a = app(1);
         let vnc = ExtraCmd {
@@ -4591,8 +4671,6 @@ mod tests {
         };
         set_extras(&mut a, vec![vnc, ExtraCmd::parse("other=echo hi")]);
         a.focus = Focus::Extra;
-        a.vnc.checked = true;
-        a.vnc.problem = Some("no graphics in tests".into());
         a
     }
 
@@ -4679,50 +4757,19 @@ mod tests {
     }
 
     #[test]
-    fn restarting_a_vnc_pane_forgets_how_the_last_session_ended() {
-        for restart in [
-            (KeyCode::Char('r'), KeyModifiers::CONTROL),
-            (KeyCode::F(5), KeyModifiers::NONE),
-        ] {
-            let mut a = vnc_app(false);
-            render(&mut a, 160, 40);
-            a.fetch_vnc(0, 0);
-            // Graphics are ruled out: the pane says so and nothing connects.
-            assert!(a.vnc.run.is_none());
-            assert!(a.targets[0].extra[0].finished_at.is_some());
-            assert_eq!(a.targets[0].extra[0].vnc_note, "no graphics in tests");
-            assert!(!a.console_captured());
-            a.key(restart.0, restart.1);
-            assert!(a.targets[0].extra[0].finished_at.is_none());
-            assert!(a.targets[0].extra[0].vnc_note.is_empty());
-            // The terminal is asked again.
-            assert!(!a.vnc.checked);
-            assert!(a.console_captured());
-        }
-    }
-
-    #[test]
-    fn the_problem_is_shown_in_the_pane() {
-        let mut a = vnc_app(false);
-        a.fetch_vnc(0, 0);
-        let out = render(&mut a, 160, 40);
-        assert!(out.contains("no graphics in tests"), "{out}");
-        assert!(out.contains("Ctrl+R or F5"), "{out}");
-    }
-
-    #[test]
     fn an_unencrypted_endpoint_is_labelled() {
         let mut a = vnc_app(false);
         let local = render(&mut a, 160, 40);
         assert!(!local.contains("UNENCRYPTED"), "{local}");
         for t in &mut a.targets {
             let v = t.cmds[0].vnc.as_mut().unwrap();
-            v.source = crate::console::VncSource::Direct(crate::console::DirectVnc {
+            v.source = console_core::VncSource::Direct(console_core::endpoint::DirectVnc {
                 host: "192.0.2.10".into(),
                 port: 5900,
                 allow_remote: true,
             });
         }
+        a.stop_vnc();
         let remote = render(&mut a, 160, 40);
         assert!(remote.contains("UNENCRYPTED"), "{remote}");
     }
@@ -4732,7 +4779,6 @@ mod tests {
         for (w, h) in [(1, 1), (10, 5), (30, 8), (45, 40), (80, 24), (200, 10)] {
             let mut a = vnc_app(false);
             render(&mut a, w, h);
-            a.fetch_vnc(0, 0);
             render(&mut a, w, h);
             a.extra_full = true;
             render(&mut a, w, h);
@@ -4778,7 +4824,7 @@ mod tests {
         let sources = discover(&[dir.path().to_path_buf()]).unwrap();
         let web = sources.iter().find(|s| s.name == "web").unwrap();
         let v = web.extras.iter().find_map(|c| c.vnc.as_ref()).unwrap();
-        let crate::console::VncSource::Direct(d) = &v.source else {
+        let console_core::VncSource::Direct(d) = &v.source else {
             panic!("not a direct endpoint")
         };
         assert_eq!(

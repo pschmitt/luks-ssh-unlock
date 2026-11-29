@@ -9,6 +9,9 @@ options and the container interface are compatible.
 
 ### Breaking
 
+- External dashboard helpers now use `CONSOLE_TUI=1` and the `console` OSC 777
+  progress namespace.
+
 - NixOS module: the per-instance text console option `console` is now
   `serialConsole`, and the graphical console option `vnc` is now `console`
   (`vnc` remains an alias). `defaultView` and `tui.defaultView` take
@@ -19,6 +22,10 @@ options and the container interface are compatible.
   `serialConsole`.
 
 ### New
+
+- The dashboard uses `console-core` for graphical and cloud text consoles.
+  Set an instance's `consoleName` to share its views and credential sources
+  with the `console` command. Existing console sidecars are still supported.
 
 - `tui`: graphical consoles of machines behind a PiKVM (`console.type =
   "pikvm"`), through kvmd's HTTP API rather than VNC: the MJPEG stream as the

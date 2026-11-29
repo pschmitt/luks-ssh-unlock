@@ -36,6 +36,8 @@ let
     # Vendored crates don't depend on the package's version: shared by both builds.
     cargoVendorDir = craneLib.vendorCargoDeps {
       cargoLockContents = normalizedContents ../Cargo.lock;
+      outputHashes."git+https://github.com/pschmitt/console?rev=f2206967d585e54dadd3d93437796cea8f5e8381#f2206967d585e54dadd3d93437796cea8f5e8381" =
+        "sha256-B4GsH/h1rlDo8BG2DRTEDz94qJTX8qEeRHBJ5Uv0uHk=";
     };
     cargoExtraArgs = "--locked";
   };
