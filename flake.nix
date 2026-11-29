@@ -69,10 +69,12 @@
                         };
                         instances.smoke = {
                           hostname = "target.example.invalid";
+                          # `vnc` and `defaultView = "vnc"` are the old names
+                          # of the graphical console; they must keep working.
                           defaultView = "vnc";
                           key = "/run/secrets/ssh_key";
                           passphraseFile = "/run/secrets/luks";
-                          console = {
+                          serialConsole = {
                             type = "oci";
                             parameters.identity = "/home/user/.ssh/id_rsa";
                           };
@@ -85,6 +87,20 @@
                             enable = true;
                             interface = "any";
                             clientHostname = "target";
+                          };
+                        };
+                        instances.kvm = {
+                          hostname = "kvm-target.example.invalid";
+                          defaultView = "console";
+                          key = "/run/secrets/ssh_key";
+                          passphraseFile = "/run/secrets/luks";
+                          console = {
+                            type = "pikvm";
+                            url = "https://pikvm.example.invalid";
+                            passwordFile = "/run/secrets/pikvm";
+                            tlsFingerprint = "AF:55:29:1D:9A:A4:07:0B:62:ED:50:F5:A9:E0:55:68:8E:2E:0D:BB:7A:B9:4E:D9:78:EF:7E:78:0E:A1:4F:B7";
+                            switchOutput = "server0_switch";
+                            switchInput = "server0_led";
                           };
                         };
                       };
@@ -102,6 +118,7 @@
                 dhcp = builtins.unsafeDiscardStringContext services.luks-ssh-unlock-dhcp-listener-smoke.serviceConfig.ExecStart;
                 console = builtins.fromJSON nixos.config.environment.etc."luks-ssh-unlock/smoke.console.json".text;
                 vnc = builtins.fromJSON nixos.config.environment.etc."luks-ssh-unlock/smoke.vnc.json".text;
+                pikvm = builtins.fromJSON nixos.config.environment.etc."luks-ssh-unlock/kvm.vnc.json".text;
                 inherit (nixos.config.systemd) sockets;
                 basicHelper = services."luks-ssh-unlock-helper-basic@".serviceConfig;
                 adminHelper = services."luks-ssh-unlock-helper-admin@".serviceConfig;
@@ -140,6 +157,18 @@
                 };
               assert console.type == "oci";
               assert console.parameters.identity == "/home/user/.ssh/id_rsa";
+              # A PiKVM console carries only its own settings (the dashboard
+              # rejects others).
+              assert pikvm.type == "pikvm" && pikvm.default;
+              assert
+                pikvm.parameters == {
+                  url = "https://pikvm.example.invalid";
+                  passwordFile = "/run/secrets/pikvm";
+                  tlsFingerprint = "AF:55:29:1D:9A:A4:07:0B:62:ED:50:F5:A9:E0:55:68:8E:2E:0D:BB:7A:B9:4E:D9:78:EF:7E:78:0E:A1:4F:B7";
+                  switchOutput = "server0_switch";
+                  switchInput = "server0_led";
+                  viewOnly = false;
+                };
               assert start == builtins.unsafeDiscardStringContext "${luks-ssh-unlock}/bin/luks-ssh-unlock run";
               assert nixpkgs.lib.hasPrefix
                 (builtins.unsafeDiscardStringContext "${luks-ssh-unlock}/bin/luks-ssh-unlock-dhcp-listener")

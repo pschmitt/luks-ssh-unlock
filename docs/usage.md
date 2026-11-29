@@ -162,10 +162,11 @@ command, or none.
 A target can instead specify a typed console in `<name>.console.json` next to
 its environment file. It replaces the `console` command from either the target
 or the common commands. The NixOS module writes this file from the instance's
-`console` option:
+`serialConsole` option (called `console` before 0.2.0; `console` is now the
+graphical console):
 
 ```nix
-console = {
+serialConsole = {
   type = "oci";
   parameters = {
     instance = "example-instance"; # Defaults to the target name.
@@ -198,7 +199,7 @@ console proxy's WebSocket. A fresh single-use token is requested every time the
 console starts, so `Ctrl+R` always gets a working one:
 
 ```nix
-console = {
+serialConsole = {
   type = "openstack";
   parameters = {
     server = "example-server"; # Defaults to the target name.
@@ -221,7 +222,8 @@ is unencrypted. The session can also be started directly with
 detaches). Tokens and console URLs are never put on a command line, in a log or
 in an error message. The console pane renders text terminal output only. The
 graphical desktop of a target comes from `<name>.vnc.json` instead (see
-"Built-in VNC viewer" below), for OCI, OpenStack or a direct VNC endpoint.
+"Built-in graphical console" below), for OCI, OpenStack, a PiKVM or a direct
+VNC endpoint.
 
 The dashboard follows each service's journal live (this needs the
 `systemd-journal` group or root-equivalent access, since the dashboard never runs as root) and checks a target again as soon as its service logs
@@ -302,20 +304,21 @@ and closed to everyone but the group.
   configuration. A literal passphrase in the environment file is held in
   memory without being wiped.
 
-## Built-in VNC viewer
+## Built-in graphical console
 
-The dashboard contains a VNC client: the remote desktop of a target is shown
-as a picture inside the console pane, next to the serial console, without
-starting any other program. It is configured per target, independent of the
-console provider, in `<name>.vnc.json` next to the environment file (the NixOS
-module writes it from the instance's `vnc` option):
+The dashboard contains a graphical console viewer: the remote desktop of a
+target is shown as a picture inside the console pane, next to the serial
+console, without starting any other program. It is configured per target,
+independent of the text console, in `<name>.vnc.json` next to the environment
+file (the NixOS module writes it from the instance's `console` option, called
+`vnc` before, which still works as an alias):
 
 ```json
 {"type": "vnc", "parameters": {"host": "127.0.0.1", "port": 5901, "passwordFile": "/run/secrets/vnc"}}
 ```
 
 ```nix
-vnc = {
+console = {
   port = 5901;
   passwordFile = "/run/secrets/vnc"; # a runtime path, never a store path
   viewOnly = false;
@@ -342,7 +345,7 @@ It takes `server` (default: the target name), `cloud`, `cloudsFile`, `caFile`,
 `allowInsecure` and `openstackBin`, as the `openstack` console above, plus the
 shared `passwordFile`, `viewOnly`, `quality`, `compression` and `resizeRemote`
 (not `host`, `port` or `allowRemote`). The NixOS module takes the same fields
-in the instance's `vnc` option with `vnc.type = "openstack"`.
+in the instance's `console` option with `console.type = "openstack"`.
 
 The graphical console of an OCI instance is `type = "oci"`. The dashboard has
 the `oci` CLI create a graphical console connection for the instance, starts an
@@ -362,7 +365,7 @@ It takes `instance` (default: the target name), `identity`, `configFile`,
 above (paths absolute; `identity` may also start with `~/`), plus the shared
 `passwordFile`, `viewOnly`, `quality`, `compression` and `resizeRemote` (not
 `host`, `port` or `allowRemote`). The NixOS module takes the same fields in
-the instance's `vnc` option with `vnc.type = "oci"`. It needs the OCI CLI and
+the instance's `console` option with `console.type = "oci"`. It needs the OCI CLI and
 OpenSSH in the PATH and an RSA key with its `.pub` file, as the serial console
 does, and outbound TCP port 443. It also takes `closeOthers`, as the serial
 console (OCI allows one console connection per instance). OCI allows one
@@ -373,6 +376,42 @@ how long. Failures of the tunnel
 are shown as one of a few fixed messages (host key rejected, key refused,
 console busy, instance without a VNC server, service unreachable); the output
 of `ssh` is never shown.
+
+A machine behind a PiKVM is `type = "pikvm"`. No VNC is involved: the
+dashboard talks to kvmd's own HTTP API. It keeps kvmd's WebSocket open (which
+keeps the PiKVM's video streamer running and carries the keys), shows the
+MJPEG stream (ustreamer only sends a frame when the screen changed) and types
+on the PiKVM's USB keyboard by key position, so `keymap` applies as for QEMU.
+When a KVM switch sits in front of the PiKVM and is exposed as kvmd GPIO
+channels (a TESmart, for example), `switchOutput` and `switchInput` name this
+machine's port: opening the console pulses the output unless the input is
+already on, and waits until it is; should the switch move to another machine
+while the console is open, the console closes rather than show the other
+machine's screen.
+
+```json
+{"type": "pikvm", "parameters": {"url": "https://pikvm.example.org", "passwordFile": "/run/secrets/pikvm", "tlsFingerprint": "AF:55:...:4F:B7", "switchOutput": "server0_switch", "switchInput": "server0_led"}}
+```
+
+```nix
+console = {
+  type = "pikvm";
+  url = "https://pikvm.example.org";
+  passwordFile = config.sops.secrets."pikvm/password".path;
+  tlsFingerprint = "AF:55:...:4F:B7"; # openssl x509 -noout -fingerprint -sha256
+  switchOutput = "server0_switch";
+  switchInput = "server0_led";
+};
+```
+
+`url` (`https://host[:port]`, TLS only) and `passwordFile` (the kvmd password,
+sent in request headers only) are required; `user` defaults to `admin`. A
+PiKVM's certificate is self-signed for `localhost`, so pin it with
+`tlsFingerprint` (its SHA-256, colons optional), or give a `caFile` for one
+issued by a CA (not both). It also takes `viewOnly` and `keymap` (not `host`,
+`port`, `allowRemote`, `quality`, `compression` or `resizeRemote`). The
+PiKVM's mouse is not used, and nothing is changed on the PiKVM except the
+switch port.
 
 Every graphical source also takes `keymap`, the keyboard layout of the guest's
 console (`de` or `us`; by default the layout of this machine's console, from
@@ -385,8 +424,9 @@ have, and every key on a server without scancodes, goes by keysym as before.
 When a target has both a VNC endpoint and a serial console, `F6` (or `c` in the
 dashboard) shows the next view. A target opens with the view whose sidecar
 says `"default": true` (`{"default": true, "type": "openstack", ...}`); the
-NixOS module writes it from the instance's `defaultView` (`"vnc"` or
-`"console"`), which defaults to `services.luks-ssh-unlock.tui.defaultView`. The pane's keys, while it has the focus and the
+NixOS module writes it from the instance's `defaultView` (`"console"`, the
+graphical console, or `"serialConsole"`; `"vnc"` is an alias for `"console"`),
+which defaults to `services.luks-ssh-unlock.tui.defaultView`. The pane's keys, while it has the focus and the
 desktop has the keyboard:
 
 | Key | Action |

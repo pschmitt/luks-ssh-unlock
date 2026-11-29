@@ -46,6 +46,13 @@ let
     "allowInsecure"
     "openstackBin"
   ];
+  pikvmOnly = [
+    "url"
+    "user"
+    "tlsFingerprint"
+    "switchOutput"
+    "switchInput"
+  ];
   ociOnly = [
     "instance"
     "identity"
@@ -401,43 +408,60 @@ in
         name: instance:
         nameValuePair "luks-ssh-unlock/${name}.console.json" {
           text = builtins.toJSON (
-            instance.console // optionalAttrs (instance.defaultView == "console") { default = true; }
+            instance.serialConsole
+            // optionalAttrs (instance.defaultView == "serialConsole") { default = true; }
           );
         }
-      ) (filterAttrs (_: instance: instance.console != null) cfg.instances))
+      ) (filterAttrs (_: instance: instance.serialConsole != null) cfg.instances))
       // (mapAttrs' (
         name: instance:
         nameValuePair "luks-ssh-unlock/${name}.vnc.json" {
           text = builtins.toJSON {
-            inherit (instance.vnc) type;
-            default = instance.defaultView == "vnc";
+            inherit (instance.console) type;
+            default = elem instance.defaultView [
+              "console"
+              "vnc"
+            ];
             # Each source takes only its own settings (the file rejects others).
             parameters = filterAttrs (_: value: value != null) (
-              removeAttrs instance.vnc (
+              removeAttrs instance.console (
                 [ "type" ]
                 ++ (
-                  if instance.vnc.type == "openstack" then
+                  if instance.console.type == "openstack" then
                     [
                       "host"
                       "port"
                       "allowRemote"
                     ]
                     ++ ociOnly
-                  else if instance.vnc.type == "oci" then
+                    ++ pikvmOnly
+                  else if instance.console.type == "oci" then
                     [
                       "host"
                       "port"
                       "allowRemote"
                     ]
                     ++ openstackOnly
+                    ++ pikvmOnly
+                  else if instance.console.type == "pikvm" then
+                    [
+                      "host"
+                      "port"
+                      "allowRemote"
+                      "quality"
+                      "compression"
+                      "resizeRemote"
+                    ]
+                    ++ ociOnly
+                    ++ remove "caFile" openstackOnly
                   else
-                    openstackOnly ++ ociOnly
+                    openstackOnly ++ ociOnly ++ pikvmOnly
                 )
               )
             );
           };
         }
-      ) (filterAttrs (_: instance: instance.vnc != null) cfg.instances))
+      ) (filterAttrs (_: instance: instance.console != null) cfg.instances))
       // optionalAttrs (cfg.tui.extraCommands != [ ]) {
         "luks-ssh-unlock/tui-commands".text = concatStringsSep "\n" cfg.tui.extraCommands + "\n";
       };
@@ -547,67 +571,85 @@ in
       }) cfg.instances)
       ++ (mapAttrsToList (name: instance: {
         assertion =
-          instance.vnc == null
-          || instance.vnc.passwordFile == null
+          instance.console == null
+          || instance.console.passwordFile == null
           || (
-            hasPrefix "/" instance.vnc.passwordFile && !hasPrefix builtins.storeDir instance.vnc.passwordFile
+            hasPrefix "/" instance.console.passwordFile
+            && !hasPrefix builtins.storeDir instance.console.passwordFile
           );
         message = ''
-          services.luks-ssh-unlock.instances.${name}.vnc.passwordFile must be an absolute
+          services.luks-ssh-unlock.instances.${name}.console.passwordFile must be an absolute
           runtime path outside the Nix store (the store is world-readable).
         '';
       }) cfg.instances)
       ++ (mapAttrsToList (name: instance: {
         assertion =
-          instance.vnc == null
-          || instance.vnc.type != "vnc"
-          || instance.vnc.allowRemote
-          || instance.vnc.host == "127.0.0.1"
-          || instance.vnc.host == "::1"
-          || instance.vnc.host == "localhost";
+          instance.console == null
+          || instance.console.type != "pikvm"
+          || (
+            instance.console.url != null
+            && hasPrefix "https://" instance.console.url
+            && instance.console.passwordFile != null
+            && (instance.console.switchOutput == null) == (instance.console.switchInput == null)
+            && !(instance.console.tlsFingerprint != null && instance.console.caFile != null)
+          );
         message = ''
-          services.luks-ssh-unlock.instances.${name}.vnc.host is not a loopback address:
-          raw VNC is not encrypted. Tunnel it to a loopback port, or set
-          vnc.allowRemote = true to accept the risk.
+          services.luks-ssh-unlock.instances.${name}.console (type pikvm) needs an
+          https:// url and a passwordFile; switchOutput and switchInput go together,
+          and tlsFingerprint and caFile exclude each other.
         '';
       }) cfg.instances)
       ++ (mapAttrsToList (name: instance: {
         assertion =
-          instance.vnc == null
-          || instance.vnc.type != "openstack"
+          instance.console == null
+          || instance.console.type != "vnc"
+          || instance.console.allowRemote
+          || instance.console.host == "127.0.0.1"
+          || instance.console.host == "::1"
+          || instance.console.host == "localhost";
+        message = ''
+          services.luks-ssh-unlock.instances.${name}.console.host is not a loopback address:
+          raw VNC is not encrypted. Tunnel it to a loopback port, or set
+          console.allowRemote = true to accept the risk.
+        '';
+      }) cfg.instances)
+      ++ (mapAttrsToList (name: instance: {
+        assertion =
+          instance.console == null
+          || instance.console.type != "openstack"
           || (
             all (path: path == null || hasPrefix "/" path) [
-              instance.vnc.cloudsFile
-              instance.vnc.caFile
-              instance.vnc.openstackBin
+              instance.console.cloudsFile
+              instance.console.caFile
+              instance.console.openstackBin
             ]
-            && (instance.vnc.cloudsFile == null || !hasPrefix builtins.storeDir instance.vnc.cloudsFile)
+            && (instance.console.cloudsFile == null || !hasPrefix builtins.storeDir instance.console.cloudsFile)
           );
         message = ''
-          services.luks-ssh-unlock.instances.${name}.vnc: cloudsFile, caFile and
+          services.luks-ssh-unlock.instances.${name}.console: cloudsFile, caFile and
           openstackBin must be absolute paths, and cloudsFile (it holds
           credentials) must be a runtime path outside the Nix store.
         '';
       }) cfg.instances)
       ++ (mapAttrsToList (name: instance: {
         assertion =
-          instance.vnc == null
-          || instance.vnc.type != "oci"
+          instance.console == null
+          || instance.console.type != "oci"
           || (
             all (path: path == null || hasPrefix "/" path) [
-              instance.vnc.configFile
-              instance.vnc.cliRcFile
+              instance.console.configFile
+              instance.console.cliRcFile
             ]
             && (
-              instance.vnc.identity == null
+              instance.console.identity == null
               || (
-                (hasPrefix "/" instance.vnc.identity || hasPrefix "~/" instance.vnc.identity)
-                && !hasPrefix builtins.storeDir instance.vnc.identity
+                (hasPrefix "/" instance.console.identity || hasPrefix "~/" instance.console.identity)
+                && !hasPrefix builtins.storeDir instance.console.identity
               )
             )
           );
         message = ''
-          services.luks-ssh-unlock.instances.${name}.vnc: configFile and cliRcFile
+          services.luks-ssh-unlock.instances.${name}.console: configFile and cliRcFile
           must be absolute paths, and identity (a private key) must be an
           absolute or ~/ runtime path outside the Nix store.
         '';
@@ -879,16 +921,18 @@ in
     tui.defaultView = mkOption {
       type = types.nullOr (
         types.enum [
+          "serialConsole"
           "console"
           "vnc"
         ]
       );
       default = null;
-      example = "vnc";
+      example = "console";
       description = ''
-        The view the dashboard shows first for a target that has it: its
-        `console` or its graphical `vnc` console. `null` keeps the order of the
-        extra commands. Each instance can override it with `defaultView`.
+        The view the dashboard shows first for a target that has it: its text
+        `serialConsole` or its graphical `console` (`vnc` is an alias for the
+        latter). `null` keeps the order of the extra commands. Each instance can
+        override it with `defaultView`.
       '';
     };
     activationScript = {
@@ -964,6 +1008,8 @@ in
       default = { };
       type = types.attrsOf (
         types.submodule {
+          # The graphical console was called `vnc`.
+          imports = [ (mkAliasOptionModule [ "vnc" ] [ "console" ]) ];
           options = {
             hostname = mkOption {
               type = types.str;
@@ -1160,6 +1206,7 @@ in
             defaultView = mkOption {
               type = types.nullOr (
                 types.enum [
+                  "serialConsole"
                   "console"
                   "vnc"
                 ]
@@ -1168,7 +1215,7 @@ in
               defaultText = literalExpression "config.services.luks-ssh-unlock.tui.defaultView";
               description = "The view the dashboard shows first for this target (see `tui.defaultView`).";
             };
-            console = mkOption {
+            serialConsole = mkOption {
               type = types.nullOr (
                 types.submodule (
                   { config, ... }:
@@ -1300,10 +1347,14 @@ in
                 )
               );
               default = null;
-              description = "Typed dashboard console configuration for this target.";
+              description = ''
+                Text console of this target in the dashboard: a command, or the
+                serial console of an OCI instance or OpenStack server. (Called
+                `console` before; `console` is now the graphical console.)
+              '';
               example = literalExpression ''{ type = "oci"; parameters.identity = "/home/user/.ssh/id_rsa"; }'';
             };
-            vnc = mkOption {
+            console = mkOption {
               type = types.nullOr (
                 types.submodule {
                   options = {
@@ -1312,6 +1363,7 @@ in
                         "vnc"
                         "openstack"
                         "oci"
+                        "pikvm"
                       ];
                       default = "vnc";
                       description = ''
@@ -1322,7 +1374,54 @@ in
                         graphical console of an OCI instance, reached through the
                         `oci` CLI and an `ssh` tunnel to a private Unix socket
                         (`instance`, `identity`, `profile`, ...). OCI allows one
-                        console client at a time.
+                        console client at a time. `pikvm` is a machine behind a
+                        PiKVM, through kvmd's own HTTP API (no VNC): `url`, `user`,
+                        `passwordFile`, `tlsFingerprint`, and `switchOutput` and
+                        `switchInput` for a KVM switch in front of it.
+                      '';
+                    };
+                    url = mkOption {
+                      type = types.nullOr types.str;
+                      default = null;
+                      example = "https://pikvm.example.org";
+                      description = "`https://host[:port]` of the PiKVM (type pikvm).";
+                    };
+                    user = mkOption {
+                      type = types.nullOr types.str;
+                      default = null;
+                      description = "kvmd user (type pikvm; `admin` when null).";
+                    };
+                    tlsFingerprint = mkOption {
+                      type = types.nullOr types.str;
+                      default = null;
+                      example = "AF:55:29:1D:9A:A4:07:0B:62:ED:50:F5:A9:E0:55:68:8E:2E:0D:BB:7A:B9:4E:D9:78:EF:7E:78:0E:A1:4F:B7";
+                      description = ''
+                        SHA-256 fingerprint of the PiKVM's TLS certificate, as
+                        `openssl x509 -noout -fingerprint -sha256` prints it (type
+                        pikvm). A PiKVM's certificate is self-signed for `localhost`
+                        unless replaced, so no CA can vouch for it: pin it here.
+                        Without it (or `caFile`), the certificate must be valid for
+                        the host of `url`.
+                      '';
+                    };
+                    switchOutput = mkOption {
+                      type = types.nullOr types.str;
+                      default = null;
+                      example = "server0_switch";
+                      description = ''
+                        kvmd GPIO output that selects this machine on a KVM switch
+                        in front of the PiKVM (type pikvm). Opening the console
+                        pulses it when `switchInput` is off.
+                      '';
+                    };
+                    switchInput = mkOption {
+                      type = types.nullOr types.str;
+                      default = null;
+                      example = "server0_led";
+                      description = ''
+                        kvmd GPIO input that is on while the KVM switch shows this
+                        machine (type pikvm). Should the switch move away while the
+                        console is open, the console closes.
                       '';
                     };
                     instance = mkOption {
@@ -1394,7 +1493,7 @@ in
                     caFile = mkOption {
                       type = types.nullOr types.str;
                       default = null;
-                      description = "CA bundle for the console proxy (type openstack).";
+                      description = "CA bundle for the console proxy (type openstack) or the PiKVM (type pikvm).";
                     };
                     allowInsecure = mkOption {
                       type = types.bool;
@@ -1426,11 +1525,14 @@ in
                       type = types.nullOr types.str;
                       default = null;
                       description = ''
-                        Runtime path of a file holding the VNC password (mode 0600,
-                        owned by root or the invoking user). It is read by the
-                        dashboard when a session starts and is never copied into
-                        the Nix store or put on a command line. Must not be a Nix
-                        store path.
+                        Runtime path of a file holding the VNC password, or for type
+                        pikvm (where it is required) the kvmd password: mode 0600 or
+                        0400, owned by root or the user running the dashboard (a
+                        root-owned file is only readable when the dashboard runs as
+                        root). It is read by the dashboard when a session starts and
+                        is never copied into the Nix store, put on a command line or
+                        in a URL. Must not be a Nix store path; a SOPS secret is the
+                        usual source.
                       '';
                       example = "/run/secrets/vnc-password";
                     };
@@ -1484,12 +1586,22 @@ in
               default = null;
               description = ''
                 Graphical console of this target, shown by the dashboard's
-                built-in viewer next to the serial console: a direct VNC endpoint
-                the noVNC console of an OpenStack server (`type = "openstack"`) or
-                the graphical console of an OCI instance (`type = "oci"`).
-                It does not depend on the console provider.
+                built-in viewer next to the text console (`serialConsole`): a
+                direct VNC endpoint, the noVNC console of an OpenStack server
+                (`type = "openstack"`), the graphical console of an OCI instance
+                (`type = "oci"`) or a machine behind a PiKVM (`type = "pikvm"`).
+                (Called `vnc` before, which still works as an alias.)
               '';
-              example = literalExpression ''{ port = 5901; passwordFile = "/run/secrets/vnc"; }'';
+              example = literalExpression ''
+                {
+                  type = "pikvm";
+                  url = "https://pikvm.example.org";
+                  passwordFile = config.sops.secrets."pikvm/password".path;
+                  tlsFingerprint = "AF:55:...:4F:B7";
+                  switchOutput = "server0_switch";
+                  switchInput = "server0_led";
+                }
+              '';
             };
             tuiCommands = mkOption {
               type = types.listOf types.str;

@@ -7,7 +7,27 @@ by one binary; `initrd-checksum.sh` stays a small shell script that uploads
 the static `initrd-measure` to the target. The command line, the environment variables, the NixOS module
 options and the container interface are compatible.
 
+### Breaking
+
+- NixOS module: the per-instance text console option `console` is now
+  `serialConsole`, and the graphical console option `vnc` is now `console`
+  (`vnc` remains an alias). `defaultView` and `tui.defaultView` take
+  `"serialConsole"` and `"console"` (`"vnc"` remains an alias for the latter).
+  A configuration that still sets `console` for a serial console fails to
+  evaluate when it has `parameters`, but a bare `console.type = "oci"` or
+  `"openstack"` now means the graphical console: rename it to
+  `serialConsole`.
+
 ### New
+
+- `tui`: graphical consoles of machines behind a PiKVM (`console.type =
+  "pikvm"`), through kvmd's HTTP API rather than VNC: the MJPEG stream as the
+  picture, keys over kvmd's WebSocket by key position (so `keymap` applies),
+  the PiKVM's certificate pinned by its SHA-256 (`tlsFingerprint`), and the
+  password from a runtime file (`passwordFile`, for example a SOPS secret).
+  With `switchOutput`/`switchInput`, opening the console selects the machine
+  on a KVM switch exposed as kvmd GPIO (a TESmart, say), and the console
+  closes if the switch moves to another machine.
 
 - The privileged helper accepts a baseline that a checksum push receiver
   owns when `INITRD_CHECKSUM_REQUIRE_SIGNATURE` is set: it reads the baseline

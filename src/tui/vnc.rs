@@ -397,7 +397,25 @@ async fn run(endpoint: VncEndpoint, shared: &Shared, mut rx: mpsc::Receiver<Inpu
             VncSource::Direct(direct) => {
                 let addr = direct.resolve().await.map_err(|e| format!("{e:#}"))?;
                 let vnc = Vnc::new(addr, password.as_deref().cloned(), options);
-                vnc.connect().await.map_err(connect_error)
+                vnc.connect().await.map(Live::Vnc).map_err(connect_error)
+            }
+            VncSource::PiKvm(opts) => {
+                let password = password
+                    .as_ref()
+                    .map(|p| zeroize::Zeroizing::new(p.as_str().to_string()))
+                    .ok_or_else(|| "a PiKVM needs a passwordFile".to_string())?;
+                // The steps that take a while show in the pane as they happen.
+                let (steps, mut step) = mpsc::unbounded_channel::<String>();
+                let kvm = crate::pikvm::connect(opts, password, |s| {
+                    let _ = steps.send(s.to_string());
+                });
+                tokio::pin!(kvm);
+                loop {
+                    tokio::select! {
+                        r = &mut kvm => break r.map(Live::PiKvm).map_err(|e| e.to_string()),
+                        Some(s) = step.recv() => shared.push(shared.status(s)).await,
+                    }
+                }
             }
             VncSource::OpenStack(console) => {
                 // A fresh token every time; the client and the WebSocket
@@ -409,6 +427,7 @@ async fn run(endpoint: VncEndpoint, shared: &Shared, mut rx: mpsc::Receiver<Inpu
                 let vnc = Vnc::new(String::new(), password.as_deref().cloned(), options);
                 vnc.connect_stream(established.stream)
                     .await
+                    .map(Live::Vnc)
                     .map_err(connect_error)
             }
             VncSource::Oci(console) => {
@@ -422,7 +441,7 @@ async fn run(endpoint: VncEndpoint, shared: &Shared, mut rx: mpsc::Receiver<Inpu
                     tokio::net::UnixStream::from_std(stream).map_err(|e| format!("{e}"))?;
                 let vnc = Vnc::new(String::new(), password.as_deref().cloned(), options);
                 match vnc.connect_stream(stream).await {
-                    Ok(b) => Ok(b),
+                    Ok(b) => Ok(Live::Vnc(b)),
                     Err(e @ ConnectError::NeedsPassword) => Err(connect_error(e)),
                     Err(e) => Err(oci_reason(session, connect_error(e)).await),
                 }
@@ -454,6 +473,49 @@ async fn run(endpoint: VncEndpoint, shared: &Shared, mut rx: mpsc::Receiver<Inpu
         // Free the console slot before the pane says it is over.
         oci_session.release();
         finish(shared, reason, secret).await;
+    }
+}
+
+/// The live connection of a viewer: an RFB session, or a PiKVM.
+enum Live {
+    Vnc(crate::vnc::backend::VncBackend),
+    PiKvm(crate::pikvm::PiKvm),
+}
+
+impl Backend for Live {
+    async fn recv(&self) -> anyhow::Result<Update> {
+        match self {
+            Live::Vnc(b) => b.recv().await,
+            Live::PiKvm(b) => b.recv().await,
+        }
+    }
+
+    async fn send(&self, input: Input) -> anyhow::Result<()> {
+        match self {
+            Live::Vnc(b) => b.send(input).await,
+            Live::PiKvm(b) => b.send(input).await,
+        }
+    }
+
+    async fn resolution(&self) -> (u16, u16) {
+        match self {
+            Live::Vnc(b) => b.resolution().await,
+            Live::PiKvm(b) => b.resolution().await,
+        }
+    }
+
+    async fn name(&self) -> String {
+        match self {
+            Live::Vnc(b) => b.name().await,
+            Live::PiKvm(b) => b.name().await,
+        }
+    }
+
+    async fn close(&self) {
+        match self {
+            Live::Vnc(b) => b.close().await,
+            Live::PiKvm(b) => b.close().await,
+        }
     }
 }
 

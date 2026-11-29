@@ -263,6 +263,9 @@ pub enum VncSource {
     /// The graphical console of an OCI instance, reached through a private
     /// Unix socket that an `ssh` tunnel listens on.
     Oci(OciConsole),
+    /// A machine behind a PiKVM (and possibly a KVM switch), through kvmd's
+    /// HTTP API: MJPEG for the picture, its WebSocket for the keys.
+    PiKvm(crate::pikvm::Options),
 }
 
 /// A direct VNC endpoint, independent of any cloud provider: a host and port
@@ -460,6 +463,8 @@ impl VncEndpoint {
             VncSource::OpenStack(o) => o.allow_insecure,
             // A private Unix socket, then SSH through the provider's bastion.
             VncSource::Oci(_) => false,
+            // Always TLS, verified or pinned.
+            VncSource::PiKvm(_) => false,
         }
     }
 
@@ -471,6 +476,7 @@ impl VncEndpoint {
             VncSource::Oci(_) => {
                 "requesting an OCI console connection (this can take a minute)".into()
             }
+            VncSource::PiKvm(p) => format!("connecting to the PiKVM at {}", p.host),
         }
     }
 }
@@ -542,6 +548,28 @@ enum VncConfig {
     Vnc { parameters: VncParameters },
     Openstack { parameters: OpenstackVncParameters },
     Oci { parameters: OciVncParameters },
+    Pikvm { parameters: PikvmParameters },
+}
+
+/// A console through a PiKVM.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PikvmParameters {
+    /// `https://host[:port]` of the PiKVM.
+    url: String,
+    user: Option<String>,
+    password_file: Option<String>,
+    /// SHA-256 of the PiKVM's certificate, as `openssl x509 -fingerprint
+    /// -sha256` prints it.
+    tls_fingerprint: Option<String>,
+    ca_file: Option<String>,
+    /// kvmd GPIO output that selects this machine on a KVM switch.
+    switch_output: Option<String>,
+    /// kvmd GPIO input that is on while this machine is selected.
+    switch_input: Option<String>,
+    #[serde(default)]
+    view_only: bool,
+    keymap: Option<String>,
 }
 
 /// Settings every graphical source shares.
@@ -668,10 +696,10 @@ fn parse_vnc(data: &[u8], target: &str) -> Result<VncEndpoint> {
     // Say what is not supported instead of what serde cannot match.
     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(data)
         && let Some(kind) = v.get("type").and_then(|t| t.as_str())
-        && !matches!(kind, "vnc" | "openstack" | "oci")
+        && !matches!(kind, "vnc" | "openstack" | "oci" | "pikvm")
     {
         bail!(
-            "unsupported VNC type \"{kind}\": only a direct VNC endpoint (type \"vnc\", host and port), an OpenStack server (type \"openstack\") and an OCI instance (type \"oci\") are supported"
+            "unsupported console type \"{kind}\": only a direct VNC endpoint (type \"vnc\", host and port), an OpenStack server (type \"openstack\"), an OCI instance (type \"oci\") and a PiKVM (type \"pikvm\") are supported"
         );
     }
     match serde_json::from_slice(data)? {
@@ -750,7 +778,106 @@ fn parse_vnc(data: &[u8], target: &str) -> Result<VncEndpoint> {
                 keymap: check_keymap(p.keymap)?,
             })
         }
+        VncConfig::Pikvm { parameters: p } => {
+            let password_file = check_password_file(p.password_file)?
+                .context("passwordFile is required for a PiKVM")?;
+            Ok(VncEndpoint {
+                source: VncSource::PiKvm(pikvm_options(
+                    &p.url,
+                    p.user,
+                    p.tls_fingerprint,
+                    p.ca_file,
+                    p.switch_output,
+                    p.switch_input,
+                )?),
+                password_file: Some(password_file),
+                view_only: p.view_only,
+                quality: None,
+                compression: None,
+                resize_remote: false,
+                keymap: check_keymap(p.keymap)?,
+            })
+        }
     }
+}
+
+/// A kvmd user name or GPIO channel: plain characters only, since both go
+/// into a request.
+fn plain_name(what: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        bail!("{what} must be a plain name (letters, digits, '_', '-', '.')");
+    }
+    Ok(())
+}
+
+fn pikvm_options(
+    url: &str,
+    user: Option<String>,
+    fingerprint: Option<String>,
+    ca_file: Option<String>,
+    switch_output: Option<String>,
+    switch_input: Option<String>,
+) -> Result<crate::pikvm::Options> {
+    let parsed = url::Url::parse(url).context("url must be https://host[:port]")?;
+    if parsed.scheme() != "https" {
+        bail!("url must start with https:// (the PiKVM is only reached over TLS)");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("url must not carry credentials (use user and passwordFile)");
+    }
+    if !matches!(parsed.path(), "" | "/") || parsed.query().is_some() || parsed.fragment().is_some()
+    {
+        bail!("url must be https://host[:port], without a path");
+    }
+    let host = match parsed.host() {
+        Some(url::Host::Domain(d)) => d.to_string(),
+        Some(url::Host::Ipv4(ip)) => ip.to_string(),
+        Some(url::Host::Ipv6(ip)) => ip.to_string(),
+        None => bail!("url has no host"),
+    };
+    let user = user.unwrap_or_else(|| "admin".into());
+    plain_name("user", &user)?;
+    let fingerprint = fingerprint
+        .map(|f| {
+            crate::pikvm::parse_fingerprint(&f).context(
+                "tlsFingerprint must be a SHA-256 fingerprint (64 hex digits, colons allowed)",
+            )
+        })
+        .transpose()?;
+    let ca_file = ca_file
+        .map(|v| {
+            let p = PathBuf::from(&v);
+            if v.is_empty() || v.contains('\0') || !p.is_absolute() {
+                bail!("caFile must be an absolute path");
+            }
+            Ok(p)
+        })
+        .transpose()?;
+    if fingerprint.is_some() && ca_file.is_some() {
+        bail!("set tlsFingerprint or caFile, not both");
+    }
+    let switch = match (switch_output, switch_input) {
+        (None, None) => None,
+        (Some(output), Some(input)) => {
+            plain_name("switchOutput", &output)?;
+            plain_name("switchInput", &input)?;
+            Some(crate::pikvm::Switch { output, input })
+        }
+        _ => bail!("switchOutput and switchInput go together"),
+    };
+    Ok(crate::pikvm::Options {
+        host,
+        port: parsed.port().unwrap_or(443),
+        user,
+        fingerprint,
+        ca_file,
+        switch,
+    })
 }
 
 /// The password of an endpoint, read from its password file (`None` when
@@ -1334,6 +1461,77 @@ mod tests {
             assert!(err.contains("\"oci\""), "{err}");
             assert!(!err.contains("secret"), "{err}");
         }
+    }
+
+    const FINGERPRINT: &str = "AF:55:29:1D:9A:A4:07:0B:62:ED:50:F5:A9:E0:55:68:8E:2E:0D:BB:7A:B9:4E:D9:78:EF:7E:78:0E:A1:4F:B7";
+
+    #[test]
+    fn a_pikvm_console_takes_its_url_pin_and_switch_port() {
+        let e = vnc(&format!(
+            r#"{{"type":"pikvm","parameters":{{"url":"https://pikvm.example:8443","passwordFile":"/run/secrets/pikvm","tlsFingerprint":"{FINGERPRINT}","switchOutput":"server0_switch","switchInput":"server0_led","keymap":"de"}}}}"#
+        ))
+        .unwrap();
+        let VncSource::PiKvm(p) = &e.source else {
+            panic!("not a PiKVM endpoint: {e:?}");
+        };
+        assert_eq!(
+            (p.host.as_str(), p.port, p.user.as_str()),
+            ("pikvm.example", 8443, "admin")
+        );
+        assert_eq!(p.fingerprint.unwrap()[0], 0xaf);
+        let switch = p.switch.as_ref().unwrap();
+        assert_eq!(
+            (switch.output.as_str(), switch.input.as_str()),
+            ("server0_switch", "server0_led")
+        );
+        assert_eq!(
+            e.password_file.as_deref(),
+            Some(Path::new("/run/secrets/pikvm"))
+        );
+        assert_eq!(e.keymap, Some(crate::vnc::keymap::Layout::De));
+        assert!(!e.unencrypted_remote());
+        assert_eq!(e.first_step(), "connecting to the PiKVM at pikvm.example");
+
+        let e = vnc(r#"{"type":"pikvm","parameters":{"url":"https://10.0.0.5","user":"kvm","passwordFile":"/run/pw"}}"#).unwrap();
+        let VncSource::PiKvm(p) = &e.source else {
+            panic!()
+        };
+        assert_eq!(
+            (p.host.as_str(), p.port, p.user.as_str()),
+            ("10.0.0.5", 443, "kvm")
+        );
+        assert!(p.fingerprint.is_none() && p.switch.is_none());
+    }
+
+    #[test]
+    fn a_pikvm_console_refuses_what_it_cannot_use_safely() {
+        for params in [
+            // No password, plain HTTP, credentials or a path in the URL.
+            r#""url":"https://pikvm""#,
+            r#""url":"http://pikvm","passwordFile":"/run/pw""#,
+            r#""url":"https://admin:pw@pikvm","passwordFile":"/run/pw""#,
+            r#""url":"https://pikvm/api","passwordFile":"/run/pw""#,
+            r#""url":"pikvm","passwordFile":"/run/pw""#,
+            // A password in the Nix store, a bad pin, both pin and CA.
+            r#""url":"https://pikvm","passwordFile":"/nix/store/x-pw""#,
+            r#""url":"https://pikvm","passwordFile":"/run/pw","tlsFingerprint":"AF:55""#,
+            r#""url":"https://pikvm","passwordFile":"/run/pw","tlsFingerprint":"AF","caFile":"/etc/ca.pem""#,
+            // Half a switch port, or a channel that is not a plain name.
+            r#""url":"https://pikvm","passwordFile":"/run/pw","switchOutput":"server0_switch""#,
+            r#""url":"https://pikvm","passwordFile":"/run/pw","switchOutput":"a&b=c","switchInput":"x""#,
+            r#""url":"https://pikvm","passwordFile":"/run/pw","user":"ad min""#,
+            // VNC-only settings do not apply.
+            r#""url":"https://pikvm","passwordFile":"/run/pw","quality":5"#,
+        ] {
+            let json = format!(r#"{{"type":"pikvm","parameters":{{{params}}}}}"#);
+            assert!(vnc(&json).is_err(), "{params}");
+        }
+        let err = format!(
+            "{:#}",
+            vnc(r#"{"type":"pikvm","parameters":{"url":"https://admin:hunter2@pikvm","passwordFile":"/run/pw"}}"#)
+                .unwrap_err()
+        );
+        assert!(!err.contains("hunter2"), "{err}");
     }
 
     fn os_console(e: &VncEndpoint) -> &OpenStackConsole {

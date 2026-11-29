@@ -12,6 +12,7 @@ mod log;
 mod notify;
 mod oci;
 mod openstack;
+mod pikvm;
 mod probe;
 mod process;
 mod progress;
