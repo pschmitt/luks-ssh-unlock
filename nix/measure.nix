@@ -37,6 +37,12 @@ let
       strictDeps = true;
       # Its few dependencies build with it.
       cargoArtifacts = null;
+      # The lock is the workspace's: vendoring it fetches the git dependencies too,
+      # which needs their hashes (see cargo-output-hashes.nix).
+      cargoVendorDir = (crane.mkLib targetPkgs).vendorCargoDeps {
+        cargoLock = ../Cargo.lock;
+        outputHashes = import ./cargo-output-hashes.nix;
+      };
       cargoExtraArgs = "--locked -p initrd-measure";
       CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
       # The unit tests run where the binary can.
