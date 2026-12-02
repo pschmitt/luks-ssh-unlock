@@ -134,7 +134,7 @@ enum ConsoleProvider {
         name: String,
         #[arg(long)]
         config: PathBuf,
-        #[arg(long)]
+        #[arg(long = "mode")]
         view: console_core::ViewKind,
     },
     /// Connect to an OpenStack serial console

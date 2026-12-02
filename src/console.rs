@@ -358,7 +358,7 @@ pub fn read_named(path: &Path) -> Result<Vec<(ExtraCmd, bool)>> {
                         "named",
                         "--config",
                         reference.config.to_string_lossy().as_ref(),
-                        "--view",
+                        "--mode",
                         view.kind.as_str(),
                         &reference.name,
                     ]),
