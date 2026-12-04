@@ -1085,6 +1085,8 @@ struct App {
     help: bool,
     /// The selected target's details are shown (`i`).
     info: bool,
+    /// The host list on the left, where there is room for it (`b`).
+    sidebar: bool,
     drag: Option<Edge>,
     /// Screen areas of the last frame, for mouse hit-testing.
     hit: Hit,
@@ -1124,6 +1126,11 @@ struct Hit {
     /// The switcher popup, and its rows of hosts.
     switcher: Rect,
     list: Rect,
+    /// The host list on the left (empty when it is not shown), its rows, and
+    /// the row of its first host.
+    sidebar: Rect,
+    sidebar_rows: Rect,
+    sidebar_offset: usize,
     logs: Rect,
     extra: Rect,
     /// The activity and the extra pane together, and the border between them.
@@ -1132,6 +1139,14 @@ struct Hit {
     yes: Rect,
     cancel: Rect,
     dialog: Rect,
+}
+
+/// Below this many columns the host list leaves the panes too little room.
+const SIDEBAR_MIN_SCREEN: u16 = 100;
+
+/// The target's service is not running (it will not be unlocked on its own).
+fn service_warning(t: &Target) -> bool {
+    t.unit.as_ref().is_some_and(|u| u.warning().is_some())
 }
 
 fn contains(r: Rect, x: u16, y: u16) -> bool {
@@ -1584,6 +1599,7 @@ pub fn run(
         extra_full: false,
         help: false,
         info: false,
+        sidebar: true,
         drag: None,
         hit: Hit::default(),
         switch_from: None,
@@ -2428,6 +2444,10 @@ impl App {
             }
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('i') if n > 0 => self.info = true,
+            KeyCode::Char('b') => {
+                self.sidebar = !self.sidebar;
+                self.vnc_resized();
+            }
             KeyCode::Char('l') if n > 0 => {
                 self.logs_full = !self.logs_full;
                 self.extra_full = false;
@@ -2555,6 +2575,7 @@ impl App {
         }
         // Top to bottom: the host line, the console, the activity.
         let extra = self.has_extras;
+        let side = self.hit.sidebar.width > 0;
         self.focus = match (self.focus, dir) {
             (Focus::List, Dir::Down) if extra => Focus::Extra,
             (Focus::List, Dir::Down) => Focus::Activity,
@@ -2565,6 +2586,10 @@ impl App {
             // Side by side: the console on the left, the activity on the right.
             (Focus::Extra, Dir::Right) if !self.portrait => Focus::Activity,
             (Focus::Activity, Dir::Left) if extra && !self.portrait => Focus::Extra,
+            // The host list is left of everything.
+            (Focus::List, Dir::Right) if side && extra => Focus::Extra,
+            (Focus::List, Dir::Right) if side => Focus::Activity,
+            (Focus::Extra | Focus::Activity, Dir::Left) if side => Focus::List,
             (f, _) => f,
         };
     }
@@ -2666,6 +2691,16 @@ impl App {
                     self.focus = Focus::List;
                     self.open_switcher();
                     return;
+                } else if contains(self.hit.sidebar, x, y) {
+                    self.focus = Focus::List;
+                    let rows = self.hit.sidebar_rows;
+                    if contains(rows, x, y) {
+                        let idx = self.hit.sidebar_offset + usize::from(y - rows.y);
+                        if idx < self.targets.len() {
+                            self.select(idx);
+                        }
+                    }
+                    return;
                 } else if contains(self.hit.logs, x, y) {
                     self.focus = Focus::Activity;
                 } else if contains(self.hit.extra, x, y) {
@@ -2691,7 +2726,7 @@ impl App {
                     self.scroll_logs(up, WHEEL_LINES);
                 } else if contains(self.hit.extra, x, y) {
                     self.scroll_extra(up, WHEEL_LINES);
-                } else if contains(self.hit.list, x, y) {
+                } else if contains(self.hit.list, x, y) || contains(self.hit.sidebar, x, y) {
                     let pos = self.list.selected().unwrap_or(0).min(n - 1);
                     let next = if up {
                         pos.saturating_sub(1)
@@ -2732,9 +2767,22 @@ impl App {
         // Cells are about twice as tall as wide: below this the side-by-side
         // layout is cramped, so stack the panes instead.
         self.portrait = area.width < 80 || u32::from(area.width) * 2 < u32::from(area.height) * 3;
-        // No permanent target list: the console on top, the activity below,
-        // and the host switcher (Ctrl+P, /) when it is asked for.
-        // A target without a console gives the activity the whole body.
+        // The host list on the left when the terminal is wide enough (`b`
+        // hides it); the switcher (Ctrl+P, /) works either way.
+        let body = match self.sidebar_width(area.width) {
+            Some(width) => {
+                let [side, rest] =
+                    Layout::horizontal([Constraint::Length(width), Constraint::Min(0)]).areas(body);
+                self.hit.sidebar = side;
+                rest
+            }
+            None => {
+                self.hit.sidebar = Rect::default();
+                body
+            }
+        };
+        // The console on top, the activity below. A target without a console
+        // gives the activity the whole body.
         let own_console = !self.visible().is_empty()
             && !self.targets.is_empty()
             && !self.targets[self.selected()].cmds.is_empty();
@@ -2762,6 +2810,9 @@ impl App {
 
         self.hit.header = header;
         f.render_widget(self.header_line(), header);
+        if self.hit.sidebar.width > 0 {
+            self.draw_sidebar(f, self.hit.sidebar);
+        }
 
         if self.targets.is_empty() {
             f.render_widget(
@@ -2899,7 +2950,7 @@ impl App {
                 pick(
                     footer.width,
                     &[
-                        " Ctrl+P / switch host · ↑↓ next/previous host · ⇧↑↓/Tab focus pane · drag the border to resize · i details · r/R refresh · u unlock · F force · S service · l full-screen activity · C full-screen console · c next view · ? help · q quit",
+                        " Ctrl+P / switch host · ↑↓ next/previous host · ⇧↑↓/Tab focus pane · drag the border to resize · b host list · i details · r/R refresh · u unlock · F force · S service · l full-screen activity · C full-screen console · c next view · ? help · q quit",
                         " Ctrl+P switch host · ↑↓ host · ⇧↑↓/Tab focus · i info · r/R refresh · u unlock · F force · S service · l log · C console · ? help · q quit",
                         " Ctrl+P switch · ↑↓ host · r refresh · u unlock · q quit",
                         " ^P · ↑↓ · r · u · q",
@@ -2937,6 +2988,10 @@ impl App {
             ),
             ("r  R", "check the selected target / all targets now"),
             ("i", "details of the selected target (dialog)"),
+            (
+                "b",
+                "show or hide the host list on the left (wide terminals)",
+            ),
             ("u", "unlock the selected target (asks first)"),
             ("F", "force unlock (skips integrity and host-key checks)"),
             ("S", "stop the target's service, or start it when stopped"),
@@ -2959,7 +3014,7 @@ impl App {
             ("PgUp PgDn Home End", "scroll the focused log or console"),
             (
                 "mouse",
-                "click the top line to switch hosts · click a pane to focus · wheel · drag the border",
+                "click a host in the list or the top line to switch · click a pane to focus · wheel · drag the border",
             ),
             ("?", "this help"),
             ("Alt+Shift+Q", "quit at once, whatever is going on"),
@@ -3068,6 +3123,77 @@ impl App {
     }
 
     /// The host switcher: the hosts that match what is typed, one per line.
+    /// The host list's width, or None when it is not shown: hidden (`b`),
+    /// in a full-screen pane, or without room beside the panes.
+    fn sidebar_width(&self, screen: u16) -> Option<u16> {
+        if !self.sidebar
+            || self.portrait
+            || self.logs_full
+            || self.extra_full
+            || self.targets.is_empty()
+            || screen < SIDEBAR_MIN_SCREEN
+        {
+            return None;
+        }
+        let names = self
+            .targets
+            .iter()
+            .map(|t| t.name.chars().count() + if service_warning(t) { 2 } else { 0 })
+            .max()
+            .unwrap_or(0);
+        // Borders, the highlight bar and the state icon with its space.
+        let width = u16::try_from(names + 5).unwrap_or(u16::MAX);
+        Some(width.clamp(12, (screen / 4).min(30)))
+    }
+
+    /// The host list: every host with its state, the selected one marked.
+    fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
+        let selected = self.selected();
+        let items: Vec<ListItem> = self
+            .targets
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let (icon, _, mut color) = summary(t);
+                // The highlight is dark gray too: keep a dim state readable on it.
+                if i == selected && color == Color::DarkGray {
+                    color = Color::Gray;
+                }
+                let mut spans = vec![
+                    Span::styled(format!("{icon} "), Style::new().fg(color)),
+                    Span::styled(t.name.clone(), Style::new().bold()),
+                ];
+                if service_warning(t) {
+                    spans.push(Span::styled(" ⚠", Style::new().yellow().bold()));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        let mut block = pane().title(" hosts ");
+        if self.focus == Focus::List && !self.filtering {
+            block = block.border_style(Style::new().cyan());
+        }
+        let list = List::new(items)
+            .block(block)
+            .highlight_style(
+                Style::new()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▌");
+        let mut state = ListState::default()
+            .with_offset(self.hit.sidebar_offset)
+            .with_selected(Some(selected));
+        f.render_stateful_widget(list, area, &mut state);
+        self.hit.sidebar_offset = state.offset();
+        self.hit.sidebar_rows = Rect::new(
+            area.x + 1,
+            area.y + 1,
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(2),
+        );
+    }
+
     fn draw_switcher(&mut self, f: &mut Frame) {
         let vis = self.visible();
         let selected = self.list.selected();
@@ -3086,7 +3212,7 @@ impl App {
                     Span::styled(format!("{:<12}", t.name), Style::new().bold()),
                     Span::styled(format!(" {label}"), Style::new().fg(color)),
                 ];
-                if t.unit.as_ref().is_some_and(|u| u.warning().is_some()) {
+                if service_warning(t) {
                     spans.push(Span::styled(" ⚠ service", Style::new().yellow().bold()));
                 }
                 ListItem::new(Line::from(spans))
@@ -3723,6 +3849,7 @@ mod tests {
             extra_full: false,
             help: false,
             info: false,
+            sidebar: true,
             drag: None,
             hit: Hit::default(),
             switch_from: None,
@@ -3759,12 +3886,14 @@ mod tests {
     }
 
     #[test]
-    fn panes_take_the_full_width_under_the_host_line() {
+    fn panes_take_the_width_beside_the_host_list_under_the_host_line() {
         let mut a = app(2);
         let out = render(&mut a, 120, 30);
-        // No target list: the activity has the whole width, below the line
+        // The activity has the width the host list leaves, below the line
         // that names the selected host.
-        assert_eq!((a.hit.logs.x, a.hit.logs.width), (0, 120));
+        let side = a.hit.sidebar.width;
+        assert!(side > 0);
+        assert_eq!((a.hit.logs.x, a.hit.logs.width), (side, 120 - side));
         assert_eq!(a.hit.header.y, 0);
         assert!(a.hit.logs.y > a.hit.header.y);
         assert_eq!(a.hit.list.width, 0);
@@ -3929,6 +4058,49 @@ mod tests {
     }
 
     #[test]
+    fn host_list_on_wide_terminals() {
+        let mut a = app(3);
+        let out = render(&mut a, 120, 30);
+        let side = a.hit.sidebar;
+        assert!(side.width >= 12 && side.width <= 30, "{side:?}");
+        assert!(out.contains("hosts") && out.contains("host2"));
+        // The panes start right of it.
+        assert!(a.hit.logs.x >= side.x + side.width);
+        // A click on a host switches to it and focuses the list.
+        a.focus = Focus::Activity;
+        let rows = a.hit.sidebar_rows;
+        a.mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            rows.x + 2,
+            rows.y + 1,
+        ));
+        assert_eq!(a.selected(), 1);
+        assert!(a.focus == Focus::List);
+        // The wheel over it moves through the hosts.
+        a.mouse(mouse(MouseEventKind::ScrollDown, rows.x + 2, rows.y));
+        assert_eq!(a.selected(), 2);
+        // Right leaves it for the panes, left comes back.
+        a.move_focus(Dir::Right);
+        assert!(a.focus == Focus::Activity);
+        a.move_focus(Dir::Left);
+        assert!(a.focus == Focus::List);
+        // `b` hides it, and the panes take the width back.
+        a.key(KeyCode::Char('b'), KeyModifiers::NONE);
+        render(&mut a, 120, 30);
+        assert_eq!(a.hit.sidebar.width, 0);
+        assert_eq!(a.hit.logs.x, 0);
+        a.key(KeyCode::Char('b'), KeyModifiers::NONE);
+        render(&mut a, 120, 30);
+        assert!(a.hit.sidebar.width > 0);
+        // Not on a narrow terminal, nor beside a full-screen pane.
+        render(&mut a, 90, 30);
+        assert_eq!(a.hit.sidebar.width, 0);
+        a.key(KeyCode::Char('l'), KeyModifiers::NONE);
+        render(&mut a, 120, 30);
+        assert_eq!(a.hit.sidebar.width, 0);
+    }
+
+    #[test]
     fn l_toggles_fullscreen_activity() {
         let mut a = app(2);
         render(&mut a, 120, 30);
@@ -3949,6 +4121,8 @@ mod tests {
     #[test]
     fn the_switcher_filters_switches_and_cancels() {
         let mut a = app(3);
+        // Only the switcher lists hosts here.
+        a.sidebar = false;
         render(&mut a, 120, 30);
         a.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
         assert!(a.filtering);

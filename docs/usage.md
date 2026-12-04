@@ -53,15 +53,19 @@ instead of a state.
 
 The top line names the selected target with its state, and how many targets
 are in each state (`●` unlocked, `○` unreachable, `✖` errors, `⚠` stopped
-services). There is no permanent target list: `Ctrl+P` or `/` (or a click on
-the top line) opens the host switcher, a popup with every target and its
-state; typing filters it by name or host, `Enter` (or a click) switches, `Esc`
-goes back to the target it was opened on. Below the top line come the console
+services). On a terminal of 100 columns or more, a narrow host list on the
+left shows every target with its state icon and marks the selected one; a
+click or the wheel switches, and `b` hides or shows it. It is not shown on a
+narrow or tall terminal and not beside a full-screen pane. `Ctrl+P` or `/` (or
+a click on the top line) opens the host switcher, a popup with every target
+and its state; typing filters it by name or host, `Enter` (or a click)
+switches, `Esc` goes back to the target it was opened on. Below the top line come the console
 (extra command pane, if configured; 80% by default, the border can be dragged)
 and the activity: side by side on a wide terminal, the activity below the
 console on a narrow or tall one (under 80 columns, or taller than about two
 thirds of its width, such as a phone or a tall tmux pane). `Shift`+arrows move
-the focus between the top line, the console and the activity. A target without
+the focus between the top line (or the host list), the console and the
+activity. A target without
 a console gives the activity the whole space. The activity is the service's
 journal (`journalctl -u luks-ssh-unlock-<name>.service`, live) interleaved
 with what the dashboard itself does (check results, unlocks), marked `svc` and
@@ -74,6 +78,7 @@ healthcheck, integrity checks, host keys, uptime) in a dialog.
 | `Up`/`Down`, `j`/`k` | Next / previous target while the top line has the focus (scroll, when a pane has it) |
 | `Shift`+`Up`/`Down`, `Tab`/`Shift`+`Tab` | Move the focus: top line, console, activity |
 | `i` | Details of the selected target, in a dialog; any key closes it |
+| `b` | Hide or show the host list on the left (wide terminals) |
 | Arrows | Also move the focus when the focused pane has no use for them |
 | `l` | Show the activity full screen; `l` or `Esc` goes back |
 | `C` | Show the console (extra command pane) full screen; `C` or `Esc` goes back |
@@ -88,8 +93,8 @@ healthcheck, integrity checks, host keys, uptime) in a dialog.
 | `Alt`+`Shift`+`Q` | Quit at once, from anywhere (also while a console has the keyboard), without waiting for consoles to end |
 | `Ctrl+]`, `Ctrl+R`/`F5` | In an interactive console, which has the keyboard otherwise: back to the dashboard, restart the console (see [Interactive consoles](#interactive-consoles)) |
 
-With a mouse: click the top line to open the switcher and a target in it to
-switch, click a pane to focus it, scroll the wheel over the activity or the
+With a mouse: click a host in the host list to switch to it, or the top line
+to open the switcher and a target in it to switch, click a pane to focus it, scroll the wheel over the activity or the
 console, and drag the border between them to resize them. The confirmation
 dialog has clickable **Yes** and **Cancel** buttons.
 

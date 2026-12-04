@@ -23,6 +23,11 @@ options and the container interface are compatible.
 
 ### New
 
+- `tui`: the host list is back, narrow, on the left of a wide terminal (100
+  columns or more): every target with its state icon, the selected one marked;
+  a click or the wheel switches. `b` hides or shows it. The switcher
+  (`Ctrl+P`, `/`) stays.
+
 - The dashboard uses `console-core` for graphical and cloud text consoles.
   Set an instance's `consoleName` to share its views and credential sources
   with the `console` command. Existing console sidecars are still supported.
