@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Pin console-core to a console commit (default: the head of console's main).
-# Updates Cargo.toml, Cargo.lock and nix/cargo-output-hashes.nix together,
-# so the cargo pin and the Nix source hash cannot drift apart.
+# Updates Cargo.toml, Cargo.lock, nix/cargo-output-hashes.nix and the console
+# flake input together, so the cargo pin, the Nix source hash and the Nix
+# build cannot drift apart.
 
 usage() {
   echo "Usage: $(basename "$0") [-h|--help] [REV]"
@@ -36,6 +37,8 @@ pin() {
     nix/cargo-output-hashes.nix || return 1
   # Pick up dependencies console-core gained or dropped.
   cargo update --package console-core >&2 || return 1
+  # The Nix build takes console-core from the console flake input.
+  nix flake lock --override-input console "github:pschmitt/console/${new}" >&2 || return 1
 }
 
 main() {

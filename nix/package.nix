@@ -16,6 +16,9 @@
   zstd,
   # The static initrd measurers (nix/measure.nix).
   initrdMeasure,
+  # Source of console-core to build instead of the Cargo.lock checkout (the
+  # flake's console input). Its dependencies must still be in Cargo.lock.
+  consoleSrc ? null,
 }:
 let
   cargoToml = lib.importTOML ../Cargo.toml;
@@ -37,6 +40,12 @@ let
     cargoVendorDir = craneLib.vendorCargoDeps {
       cargoLockContents = normalizedContents ../Cargo.lock;
       outputHashes = import ./cargo-output-hashes.nix;
+      overrideVendorGitCheckout =
+        packages: checkout:
+        if consoleSrc != null && lib.any (p: p.name == "console-core") packages then
+          checkout.overrideAttrs { src = consoleSrc; }
+        else
+          checkout;
     };
     cargoExtraArgs = "--locked";
   };

@@ -7,6 +7,14 @@
     # Builds the dependencies in their own derivation, so CI caches and hosts
     # reuse them instead of recompiling every crate on each change.
     crane.url = "github:ipetkov/crane";
+    # The source console-core is built from, in place of the checkout of its
+    # rev in Cargo.lock. Consumers make it follow their own console input, so
+    # this parser reads the console config those hosts run.
+    # scripts/bump-console-core.sh keeps it on the Cargo.lock rev here.
+    console = {
+      url = "github:pschmitt/console";
+      flake = false;
+    };
   };
 
   outputs =
@@ -15,6 +23,7 @@
       nixpkgs,
       flake-utils,
       crane,
+      console,
     }:
     let
       # The static measurer initrd-checksum uploads, one binary per target
@@ -25,6 +34,7 @@
         pkgs.callPackage ./nix/package.nix {
           craneLib = crane.mkLib pkgs;
           initrdMeasure = measureFor pkgs;
+          consoleSrc = console;
         };
       eachSystem = flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (
         system:

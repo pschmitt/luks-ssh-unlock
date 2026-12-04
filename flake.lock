@@ -1,5 +1,21 @@
 {
   "nodes": {
+    "console": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796394889,
+        "narHash": "sha256-HOcvzw6M6QMFDPuME7FWo1NN/n+ZM98wmXwfDLv6Rf8=",
+        "owner": "pschmitt",
+        "repo": "console",
+        "rev": "a52698428aecbb8791768e0ddbf9278205452130",
+        "type": "github"
+      },
+      "original": {
+        "owner": "pschmitt",
+        "repo": "console",
+        "type": "github"
+      }
+    },
     "crane": {
       "locked": {
         "lastModified": 1794962885,
@@ -51,6 +67,7 @@
     },
     "root": {
       "inputs": {
+        "console": "console",
         "crane": "crane",
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs"
