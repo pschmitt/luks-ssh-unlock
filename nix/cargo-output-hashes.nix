@@ -2,6 +2,6 @@
 # sources at build time; without them it calls builtins.fetchGit during
 # evaluation, which restricted evaluation (Circus) refuses.
 {
-  "git+https://github.com/pschmitt/console?rev=83fa1bf80c9bf9ed330aef3252cad75297e6d717#83fa1bf80c9bf9ed330aef3252cad75297e6d717" =
-    "sha256-N5FKcJ5hyxYbeOV6IJq5eJwkqyNKpYrovTGsT9NLcTY=";
+  "git+https://github.com/pschmitt/console?rev=a52698428aecbb8791768e0ddbf9278205452130#a52698428aecbb8791768e0ddbf9278205452130" =
+    "sha256-HOcvzw6M6QMFDPuME7FWo1NN/n+ZM98wmXwfDLv6Rf8=";
 }
