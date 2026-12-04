@@ -1,0 +1,48 @@
+# Keep the console-core pin on the head of console's main. The hosts run the
+# console from that main, and a console-core that does not know a key of the
+# console config (wait_for, 2026-12-04) cannot read it.
+name: console-core
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: write
+  pull-requests: write
+concurrency:
+  group: ${{ github.workflow }}
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    env:
+      BRANCH: console-core-bump
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pschmitt/ci-workflows/.github/actions/nix-setup@main
+      - id: bump
+        run: |
+          rev="$(nix develop -c scripts/bump-console-core.sh)"
+          echo "rev=${rev}" >> "$GITHUB_OUTPUT"
+      # A pull request opened with the workflow token starts no other
+      # workflow, so the tests run here.
+      - if: steps.bump.outputs.rev != ''
+        run: nix develop -c cargo test --locked
+      - if: steps.bump.outputs.rev != ''
+        env:
+          REV: ${{ steps.bump.outputs.rev }}
+        run: |
+          short="${REV:0:7}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$BRANCH"
+          git commit -am "Use console-core ${short}"
+          git push --force origin "$BRANCH"
+          if [[ -z "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]]
+          then
+            gh pr create --head "$BRANCH" --label dependencies \
+              --title "Use console-core ${short}" \
+              --body "Pins console-core to [${short}](https://github.com/pschmitt/console/commit/${REV}), the head of console's main. \`cargo test --locked\` passed in the [bump run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+          else
+            gh pr edit "$BRANCH" --title "Use console-core ${short}"
+          fi
