@@ -730,6 +730,10 @@ fn default_first(mut cmds: Vec<ExtraCmd>, default: Option<&str>) -> Vec<ExtraCmd
     cmds
 }
 
+fn warn_console(name: &str, e: &anyhow::Error) {
+    eprintln!("luks-ssh-unlock: {name}: console unavailable: {e:#}");
+}
+
 fn permission_denied(e: &anyhow::Error) -> bool {
     e.chain()
         .filter_map(|c| c.downcast_ref::<std::io::Error>())
@@ -844,10 +848,15 @@ pub fn discover(files: &[PathBuf]) -> Result<Vec<Source>> {
             // directory is closed to the user are simply absent.
             let lenient = matches!(privileged, Privileged::Always(_));
             let mut extras = read_extras(&p.with_extension("tui-commands"));
+            // A console that cannot be read costs its views, not the dashboard:
+            // the target stays usable for unlocking.
             let named = match crate::console::read_named(&p.with_extension("console-name.json")) {
                 Ok(views) => views,
                 Err(e) if lenient && permission_denied(&e) => Vec::new(),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    warn_console(&name, &e);
+                    Vec::new()
+                }
             };
             let console = crate::console::read(&p.with_extension("console.json"), &name);
             let vnc = crate::console::read_vnc(&p.with_extension("vnc.json"), &name);
@@ -865,7 +874,7 @@ pub fn discover(files: &[PathBuf]) -> Result<Vec<Source>> {
                     }
                     Ok(None) => {}
                     Err(e) if lenient && permission_denied(&e) => {}
-                    Err(e) => return Err(e),
+                    Err(e) => warn_console(&name, &e),
                 }
             }
             Ok(Source {
@@ -4833,10 +4842,11 @@ mod tests {
         );
         let db = sources.iter().find(|s| s.name == "db").unwrap();
         assert!(db.extras.iter().all(|c| c.vnc.is_none()));
-        // A bad file is an error naming the file, not a silent skip.
+        // A bad file costs that console, not the target or the dashboard.
         std::fs::write(dir.path().join("web.vnc.json"), "{").unwrap();
-        let err = format!("{:#}", discover(&[dir.path().to_path_buf()]).err().unwrap());
-        assert!(err.contains("web.vnc.json"), "{err}");
+        let sources = discover(&[dir.path().to_path_buf()]).unwrap();
+        let web = sources.iter().find(|s| s.name == "web").unwrap();
+        assert!(web.extras.iter().all(|c| c.vnc.is_none()));
     }
 
     #[test]
