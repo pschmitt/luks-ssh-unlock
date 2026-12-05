@@ -19,7 +19,7 @@ anyhow = "1"
 jiff = "1.0"
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
 clap_complete = "4"
-console-core = { git = "https://github.com/pschmitt/console", rev = "a52698428aecbb8791768e0ddbf9278205452130", version = "0.1.0" }
+console-core = { git = "https://github.com/pschmitt/console", rev = "4bfaffea5fa6b2dd6c278642605e54a7c574441a", version = "0.1.0" }
 libc = "0.2"
 ratatui = "0.30"
 serde = { version = "1", features = ["derive"] }
