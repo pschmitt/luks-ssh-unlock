@@ -2,7 +2,7 @@
 name = "luks-ssh-unlock"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.94"
 description = "Unlock LUKS-encrypted hosts remotely by feeding their initrd the passphrase over SSH"
 license = "GPL-3.0-only"
 repository = "https://github.com/pschmitt/luks-ssh-unlock"

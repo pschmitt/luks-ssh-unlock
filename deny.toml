@@ -9,6 +9,16 @@ targets = [
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # IronRDP's SSPI tree (via console-core) pins the affected RSA prerelease.
+    # The RDP path uses password authentication and never handles an RSA
+    # private key.
+    { id = "RUSTSEC-2023-0071", reason = "RDP uses password authentication and rustls/ring. Smart-card private-key operations are unreachable. Remove when IronRDP can use a patched rsa." },
+    # IronRDP pins picky, and with it curve25519-dalek 5.0.0-rc.1. In that
+    # version the faulty backend needs --cfg
+    # curve25519_dalek_backend="unstable_avx512" and a nightly compiler.
+    { id = "RUSTSEC-2026-0620", reason = "The AVX-512 backend is not enabled: the build uses stable Rust and sets no backend cfg. Remove when IronRDP allows curve25519-dalek 5.1." },
+]
 
 [bans]
 # ratatui's dependency tree carries a few duplicate versions; report them
