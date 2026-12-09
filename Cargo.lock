@@ -552,7 +552,7 @@ dependencies = [
 [[package]]
 name = "console-core"
 version = "0.1.0"
-source = "git+https://github.com/pschmitt/console?rev=9b2dcb3db3db9d79d8469470e9771f0046749754#9b2dcb3db3db9d79d8469470e9771f0046749754"
+source = "git+https://github.com/pschmitt/console?rev=46ec3947e8f9c42681e7a33a37aaeaf459f2aa71#46ec3947e8f9c42681e7a33a37aaeaf459f2aa71"
 dependencies = [
  "anyhow",
  "flate2",
