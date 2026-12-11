@@ -552,7 +552,7 @@ dependencies = [
 [[package]]
 name = "console-core"
 version = "0.1.0"
-source = "git+https://github.com/pschmitt/console?rev=992ae224ca4b1e45b3d7c8f9d46eaea13128ca3a#992ae224ca4b1e45b3d7c8f9d46eaea13128ca3a"
+source = "git+https://github.com/pschmitt/console?rev=13b8d4aee5ff867256e1479a6ddbb2b2175ec21a#13b8d4aee5ff867256e1479a6ddbb2b2175ec21a"
 dependencies = [
  "anyhow",
  "flate2",
@@ -565,6 +565,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
+ "terminal-graphics",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -3663,6 +3664,14 @@ dependencies = [
  "rustix",
  "signal-hook",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "terminal-graphics"
+version = "0.1.0"
+source = "git+https://github.com/pschmitt/console?rev=13b8d4aee5ff867256e1479a6ddbb2b2175ec21a#13b8d4aee5ff867256e1479a6ddbb2b2175ec21a"
+dependencies = [
+ "base64 0.23.1",
 ]
 
 [[package]]

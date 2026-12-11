@@ -45,6 +45,7 @@ exceptions = [
     # This crate itself.
     { name = "luks-ssh-unlock", allow = ["GPL-3.0-only"] },
     { name = "console-core", allow = ["GPL-3.0-only"] },
+    { name = "terminal-graphics", allow = ["GPL-3.0-only"] },
     { name = "ring", allow = ["OpenSSL", "MIT", "ISC"] },
 ]
 
