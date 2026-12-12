@@ -79,6 +79,7 @@
                         };
                         instances.smoke = {
                           hostname = "target.example.invalid";
+                          sshProxyProgram = "/run/current-system/sw/bin/example-proxy";
                           # `vnc` and `defaultView = "vnc"` are the old names
                           # of the graphical console; they must keep working.
                           defaultView = "vnc";
@@ -153,6 +154,8 @@
               assert !(builtins.elem "luks-ssh-unlock-admin" users.alice.extraGroups);
               assert builtins.elem "luks-ssh-unlock-admin" users.bob.extraGroups;
               assert nixos.config.environment.etc."luks-ssh-unlock/smoke.env".mode == "0600";
+              assert nixpkgs.lib.hasInfix "SSH_PROXY_PROGRAM=/run/current-system/sw/bin/example-proxy"
+                nixos.config.environment.etc."luks-ssh-unlock/smoke.env".text;
               assert vnc.type == "vnc";
               # The view the dashboard shows first.
               assert vnc.default && !(console ? default);

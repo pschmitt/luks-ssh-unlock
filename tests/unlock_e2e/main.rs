@@ -507,6 +507,43 @@ fn missing_signature_depends_on_require_signature() {
     );
 }
 
+// The proxy carries SSH bytes; it never receives the passphrase in plaintext.
+#[test]
+fn unlock_through_proxy_program_with_pinned_initrd_key() {
+    if !have_tool("nc") {
+        eprintln!("skipped: no nc on PATH");
+        return;
+    }
+    let fx = Fixture::new();
+    let proxy = fx.write("proxy", 0o700, "#!/bin/sh\nexec nc 127.0.0.1 \"$2\"\n");
+    let pinned = format!("[127.0.0.2]:{} {}", fx.initrd.port, fx.initrd.host_key);
+    let run = fx.run_once(&[
+        ("SSH_PROXY_PROGRAM", proxy.to_str().unwrap()),
+        ("SSH_CONNECT_ADDRESS", "127.0.0.2"),
+        ("SSH_INITRD_KNOWN_HOSTS", &pinned),
+    ]);
+    assert_unlocked(&fx, &run);
+}
+
+#[test]
+fn proxy_program_still_refuses_wrong_initrd_host_key() {
+    if !have_tool("nc") {
+        eprintln!("skipped: no nc on PATH");
+        return;
+    }
+    let fx = Fixture::new();
+    let proxy = fx.write("proxy", 0o700, "#!/bin/sh\nexec nc 127.0.0.1 \"$2\"\n");
+    let wrong_key = format!("[127.0.0.2]:{} {}", fx.initrd.port, fx.regular_host_key);
+    let run = fx.run_once(&[
+        ("SSH_PROXY_PROGRAM", proxy.to_str().unwrap()),
+        ("SSH_CONNECT_ADDRESS", "127.0.0.2"),
+        ("SSH_INITRD_KNOWN_HOSTS", &wrong_key),
+    ]);
+    assert_refused(&fx, &run);
+    assert!(!fx.initrd.log_text().contains("Accepted publickey"));
+    assert!(fx.remote_commands().is_empty());
+}
+
 // --------------------------------------------------------------- jumphost
 
 fn jumphost_env(fx: &Fixture, jump: &fixture::Sshd) -> (String, String, String) {

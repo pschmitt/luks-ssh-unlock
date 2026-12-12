@@ -318,7 +318,7 @@ and closed to everyone but the group.
   `PATH`; the `ProxyCommand` runs through `/bin/sh`; the checksum script runs
   commands on the target that are not vetted; `ssh` reads the global
   `known_hosts`; with unpinned initrd host keys a probe does not verify the
-  host (`StrictHostKeyChecking=no`); the healthcheck and jump host are trusted
+  host (`StrictHostKeyChecking=no`); the proxy program, healthcheck and jump host are trusted
   configuration. A literal passphrase in the environment file is held in
   memory without being wiped.
 

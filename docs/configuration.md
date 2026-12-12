@@ -29,6 +29,7 @@ flag aliases.
 | `SSH_KNOWN_HOSTS`, `SSH_KNOWN_HOSTS_FILE` | `--ssh-known-hosts[-file]` | | Host keys of the booted system, inline or as a file. Also the allowed signers of the baseline. |
 | `SSH_INITRD_KNOWN_HOSTS`, `SSH_INITRD_KNOWN_HOSTS_FILE` | `--ssh-initrd-known-hosts[-file]` | | Host keys of the initrd SSH server. |
 | `FORCE_IPV4`, `FORCE_IPV6` | `-4`, `-6` | off | Use one address family. |
+| `SSH_PROXY_PROGRAM` | `--ssh-proxy-program` | | Absolute path to a trusted executable called with target host and port. Mutually exclusive with a jumphost; automatically skips the direct TCP port probe. |
 | `SKIP_SSH_PORT_CHECK` | `--skip-ssh-port-check` | off | Skip the TCP probe of the SSH port. |
 | `SSH_CONNECT_ADDRESS`, `SSH_HOSTKEY_ALIAS` | | | Connect to this address but verify host keys under this name. The DHCP listener sets them. |
 

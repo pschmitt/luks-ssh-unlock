@@ -148,6 +148,10 @@ pub struct GlobalOpts {
     )]
     pub jumphost: Option<String>,
 
+    /// Executable proxy receiving host and port [env: SSH_PROXY_PROGRAM]
+    #[arg(long, global = true, value_name = "FILE", help_heading = "SSH")]
+    pub ssh_proxy_program: Option<String>,
+
     /// Jumphost SSH user [env: SSH_JUMPHOST_USERNAME, default: root]
     #[arg(long, short = 'U', visible_alias = "ssh-jumphost-username", aliases = ["jusername", "ju"], global = true, value_name = "USER", help_heading = "Jumphost")]
     pub jumphost_username: Option<String>,
@@ -428,6 +432,7 @@ pub struct Settings {
     pub ip_family: IpFamily,
     pub skip_port_check: bool,
     pub jumphost: Option<Jumphost>,
+    pub proxy_program: Option<PathBuf>,
     pub luks_type: LuksType,
     pub passphrase: Option<String>,
     pub passphrase_file: Option<PathBuf>,
@@ -531,6 +536,26 @@ impl Settings {
             None => None,
         };
 
+        let proxy_program = val(&opts.ssh_proxy_program, "SSH_PROXY_PROGRAM").map(PathBuf::from);
+        if let Some(path) = &proxy_program {
+            if path.to_string_lossy().contains('%') {
+                bail!("SSH_PROXY_PROGRAM must not contain percent characters");
+            }
+            if !path.is_absolute() {
+                bail!("SSH_PROXY_PROGRAM must be an absolute path");
+            }
+            if hostname.contains('%')
+                || env("SSH_CONNECT_ADDRESS").is_some_and(|s| s.contains('%'))
+                || val(&opts.healthcheck_host, "HEALTHCHECK_REMOTE_HOSTNAME")
+                    .is_some_and(|s| s.contains('%'))
+            {
+                bail!("proxy target must not contain percent characters");
+            }
+            if jumphost.is_some() {
+                bail!("SSH_PROXY_PROGRAM and SSH_JUMPHOST are mutually exclusive");
+            }
+        }
+
         let luks_type =
             LuksType::parse(&val(&opts.luks_type, "LUKS_TYPE").unwrap_or("raw".into()))?;
 
@@ -591,8 +616,10 @@ impl Settings {
             )
             .map(PathBuf::from),
             ip_family,
-            skip_port_check: flag(opts.skip_ssh_port_check, "SKIP_SSH_PORT_CHECK"),
+            skip_port_check: flag(opts.skip_ssh_port_check, "SKIP_SSH_PORT_CHECK")
+                || proxy_program.is_some(),
             jumphost,
+            proxy_program,
             luks_type,
             passphrase: val(&opts.luks_passphrase, "LUKS_PASSPHRASE"),
             passphrase_file,
@@ -760,6 +787,25 @@ mod tests {
     fn empty_passphrase_file_disables_default() {
         let s = resolve(&[("SSH_HOSTNAME", "h"), ("LUKS_PASSPHRASE_FILE", "")]).unwrap();
         assert!(s.passphrase_file.is_none());
+    }
+
+    #[test]
+    fn proxy_rejects_untrusted_forms_and_jumphost() {
+        for pairs in [
+            vec![("SSH_HOSTNAME", "guest"), ("SSH_PROXY_PROGRAM", "relative")],
+            vec![("SSH_HOSTNAME", "guest"), ("SSH_PROXY_PROGRAM", "/bin/p%h")],
+            vec![
+                ("SSH_HOSTNAME", "guest"),
+                ("SSH_PROXY_PROGRAM", "/bin/proxy"),
+                ("SSH_JUMPHOST", "jump"),
+            ],
+            vec![
+                ("SSH_HOSTNAME", "bad%h"),
+                ("SSH_PROXY_PROGRAM", "/bin/proxy"),
+            ],
+        ] {
+            assert!(resolve(&pairs).is_err());
+        }
     }
 
     #[test]

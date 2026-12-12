@@ -23,6 +23,8 @@ options and the container interface are compatible.
 
 ### New
 
+- SSH connections can use a trusted proxy executable for nonstandard transports.
+
 - `tui`: the host list is back, narrow, on the left of a wide terminal (100
   columns or more): every target with its state icon, the selected one marked;
   a click or the wheel switches. `b` hides or shows it. The switcher

@@ -313,6 +313,8 @@ in
                 SSH_INITRD_KNOWN_HOSTS_FILE=${initrdKnownHostsPath}
               ''}
 
+              ${optionalString (sshProxyProgram != null) "SSH_PROXY_PROGRAM=${toString sshProxyProgram}"}
+
               ${optionalString (jumpHost != null && jumpHost.enable) ''
                 SSH_JUMPHOST=${jumpHost.hostname}
                 SSH_JUMPHOST_USERNAME=${jumpHost.username}
@@ -495,6 +497,15 @@ in
         message = "services.luks-ssh-unlock.tui.consoleConfigFile must be an absolute runtime path.";
       }
     ]
+    ++ mapAttrsToList (name: instance: {
+      assertion =
+        instance.sshProxyProgram == null
+        || (
+          builtins.match "/[^[:space:]#%]+" (toString instance.sshProxyProgram) != null
+          && (instance.jumpHost == null || !instance.jumpHost.enable)
+        );
+      message = "services.luks-ssh-unlock.instances.${name}.sshProxyProgram must be an absolute path without whitespace, # or %, and cannot be combined with jumpHost.";
+    }) cfg.instances
     ++ mapAttrsToList (name: instance: {
       assertion =
         instance.consoleName == null || (instance.console == null && instance.serialConsole == null);
@@ -1650,6 +1661,11 @@ in
                 (`"console="`) removes that label for this target.
               '';
               example = literalExpression ''[ "console=ipmi-console {host}" ]'';
+            };
+            sshProxyProgram = mkOption {
+              type = nullPathOrStr;
+              default = null;
+              description = "Executable SSH proxy, called with the target host and port.";
             };
             skipSshPortCheck = mkOption {
               type = types.bool;

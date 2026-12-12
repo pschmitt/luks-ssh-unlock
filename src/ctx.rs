@@ -308,7 +308,15 @@ impl Ctx {
 
     /// `ProxyCommand=ssh ... -W %h:%p` through the jumphost, if any. Unlike
     /// `ProxyJump`, this keeps our host-key settings for the hop.
-    pub fn proxy_command(&self) -> Option<String> {
+    pub fn proxy_command(&self, ep: &Endpoint) -> Option<String> {
+        if let Some(program) = &self.s.proxy_program {
+            return Some(format!(
+                "ProxyCommand={} {} {}",
+                shell_quote(&program.to_string_lossy()),
+                shell_quote(ep.connect_address.as_deref().unwrap_or(&ep.host)),
+                self.s.port
+            ));
+        }
         let jump = self.s.jumphost.as_ref()?;
         let mut parts = vec!["ssh".to_string()];
         parts.extend(self.base_opts(&self.jumphost_known_hosts()));
@@ -340,7 +348,7 @@ impl Ctx {
         if let Some(alias) = &ep.hostkey_alias {
             o.extend(["-o".into(), format!("HostKeyAlias={alias}")]);
         }
-        if let Some(proxy) = self.proxy_command() {
+        if let Some(proxy) = self.proxy_command(ep) {
             o.extend(["-o".into(), proxy]);
         }
         o
@@ -440,7 +448,7 @@ impl Ctx {
         if let Some(alias) = &ep.hostkey_alias {
             opts.push(format!("HostKeyAlias={alias}"));
         }
-        if let Some(proxy) = self.proxy_command() {
+        if let Some(proxy) = self.proxy_command(&ep) {
             opts.push(proxy);
         }
         for opt in opts {
@@ -549,11 +557,33 @@ mod tests {
             ("SSH_JUMPHOST_PORT", "2200"),
             ("SSH_KNOWN_HOSTS", "bastion ssh-ed25519 AAAA"),
         ]);
-        let proxy = c.proxy_command().unwrap();
+        let proxy = c.proxy_command(&c.endpoint()).unwrap();
         assert!(proxy.starts_with("ProxyCommand=ssh -F /dev/null"));
         assert!(proxy.contains("-p 2200"));
         assert!(proxy.contains("StrictHostKeyChecking=yes"));
         assert!(proxy.ends_with("bastion -W %h:%p"));
+    }
+
+    #[test]
+    fn proxy_program_applies_to_ssh_and_checksum_without_disabling_host_verification() {
+        let (c, _d) = ctx(&[
+            ("SSH_HOSTNAME", "guest.example"),
+            ("SSH_PROXY_PROGRAM", "/usr/bin/proxy"),
+            ("SSH_INITRD_KNOWN_HOSTS", "guest.example ssh-ed25519 AAAA"),
+        ]);
+        let ep = c.endpoint();
+        let opts = args(&c.ssh(&ep, KnownHostsKind::Initrd, &[], None));
+        assert!(
+            opts.iter()
+                .any(|a| a == "ProxyCommand=/usr/bin/proxy guest.example 22")
+        );
+        assert!(opts.iter().any(|a| a == "StrictHostKeyChecking=yes"));
+        assert!(c.s.skip_port_check);
+        assert!(
+            c.checksum_ssh_args()
+                .iter()
+                .any(|a| a.contains("ProxyCommand=/usr/bin/proxy guest.example 22"))
+        );
     }
 
     #[test]

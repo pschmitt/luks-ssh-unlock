@@ -242,7 +242,14 @@ impl SystemBackend {
         }
 
         self.command("ssh")?;
-        if s.jumphost.is_some() {
+        if let Some(program) = &s.proxy_program {
+            refuse(
+                "SSH_PROXY_PROGRAM",
+                program,
+                v.program(program, &self.env.dirs),
+            )?;
+        }
+        if s.jumphost.is_some() || s.proxy_program.is_some() {
             // ssh runs a ProxyCommand through the shell.
             v.file(Path::new("/bin/sh"))
                 .map_err(|_| Failure::Environment)?;
@@ -1293,6 +1300,21 @@ exit 0
         assert_eq!(scene.run(UNLOCK).first()["status"], "ok");
         let argv = scene.log("keygen.argv").unwrap();
         assert!(argv.contains("initrd-checksum"));
+    }
+
+    #[test]
+    fn proxy_executable_must_be_trusted_before_unlock() {
+        let scene = Scene::new();
+        scene.put("bin/proxy", "", 0o777);
+        scene.config(
+            &[],
+            &[format!(
+                "SSH_PROXY_PROGRAM={}",
+                scene.p("bin/proxy").display()
+            )],
+        );
+        assert_eq!(scene.run(UNLOCK).code(), "untrusted_config");
+        assert!(scene.ran_nothing());
     }
 
     #[test]
