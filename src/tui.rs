@@ -30,6 +30,7 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::ctx::{Ctx, Mode};
 use crate::daemon::State;
+use crate::hold::{self, Hold, HoldStore};
 use crate::log::{Level, LogLine, Logger};
 use crate::settings::{GlobalOpts, Settings, parse_env_file};
 use crate::status::{Report, Severity, TargetState};
@@ -915,6 +916,8 @@ enum Msg {
     ConsoleData(usize, usize, u64, Vec<u8>),
     /// The run ended; the exit code, or none when it was killed by a signal.
     ExtraDone(usize, usize, u64, Option<i32>),
+    /// The holds, as of now.
+    Holds(Vec<Hold>),
 }
 
 /// What systemd says about the target's service.
@@ -988,6 +991,8 @@ struct Target {
     /// Extra commands of this target, and their output.
     cmds: Vec<ExtraCmd>,
     extra: Vec<ExtraOut>,
+    /// The hold this target is under, if any.
+    hold: Option<Hold>,
 }
 
 /// One line of the activity pane: something the service logged to its
@@ -1070,6 +1075,8 @@ struct App {
     targets: Vec<Target>,
     list: ListState,
     confirm: Option<(usize, bool)>,
+    /// Releasing the hold of this target awaits confirmation.
+    confirm_release: Option<usize>,
     refresh: Duration,
     quit: bool,
     /// Lines scrolled up from the bottom of the log pane.
@@ -1088,6 +1095,8 @@ struct App {
     /// The host list on the left, where there is room for it (`b`).
     sidebar: bool,
     drag: Option<Edge>,
+    /// Where holds are read and written directly.
+    holds_store: HoldStore,
     /// Screen areas of the last frame, for mouse hit-testing.
     hit: Hit,
     /// The host switcher (`Ctrl+P`, `/`): its filter, whether it is open, and
@@ -1147,6 +1156,79 @@ const SIDEBAR_MIN_SCREEN: u16 = 100;
 /// The target's service is not running (it will not be unlocked on its own).
 fn service_warning(t: &Target) -> bool {
     t.unit.as_ref().is_some_and(|u| u.warning().is_some())
+}
+
+/// How often the holds are read again.
+const HOLDS_POLL: Duration = Duration::from_secs(5);
+
+/// The holds: from the directory when it can be read, else (it is root's)
+/// from the privileged helper. None when neither works, which leaves what
+/// is shown as it was.
+fn load_holds(store: &HoldStore) -> Option<Vec<Hold>> {
+    match store.list() {
+        Ok(holds) => Some(holds),
+        Err(e) if e.permission_denied() => crate::helper::client::Client::system().holds().ok(),
+        Err(_) => None,
+    }
+}
+
+/// Place or lift a hold on a target, directly or through the helper, tell
+/// the activity how it went and refresh the holds shown.
+fn hold_task(store: HoldStore, idx: usize, name: String, release: bool, tx: Sender<Msg>) {
+    use crate::helper::client::Client;
+    let by = format!("{} (dashboard)", hold::default_author());
+    let by = hold::display_safe(&by, hold::MAX_BY);
+    let result: Result<String, String> = if release {
+        let released = match store.release(&name) {
+            Ok(released) => Ok(released),
+            Err(e) if e.permission_denied() => Client::system()
+                .release(&name)
+                .map_err(|e| format!("releasing needs the admin helper group: {e}")),
+            Err(e) => Err(e.to_string()),
+        };
+        released.map(|released| {
+            if released {
+                "Hold released: the passphrase may be sent again".to_string()
+            } else {
+                "The target was not held".to_string()
+            }
+        })
+    } else {
+        let reason = Some("held from the dashboard");
+        let placed = match store.hold(&name, reason, Some(&by)) {
+            Ok(placed) => Ok(placed),
+            Err(e) if e.permission_denied() => Client::system()
+                .hold(&name, reason, Some(&by))
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        placed.map(|placed| {
+            if placed {
+                "Target held: no passphrase will be sent until it is released".to_string()
+            } else {
+                "The target is already held".to_string()
+            }
+        })
+    };
+    let (level, message) = match result {
+        Ok(m) => (Level::Warning, m),
+        Err(e) => (
+            Level::Error,
+            format!("{} failed: {e}", if release { "Release" } else { "Hold" }),
+        ),
+    };
+    let _ = tx.send(Msg::Service(
+        idx,
+        Entry {
+            at: Timestamp::now(),
+            level,
+            service: false,
+            message,
+        },
+    ));
+    if let Some(holds) = load_holds(&store) {
+        let _ = tx.send(Msg::Holds(holds));
+    }
 }
 
 fn contains(r: Rect, x: u16, y: u16) -> bool {
@@ -1501,11 +1583,14 @@ pub fn run(
             tx: None,
             extra: (0..cmds.len()).map(|_| ExtraOut::default()).collect(),
             cmds,
+            hold: None,
         };
         let direct = match helper_host {
             Some(_) => None,
             None => Some(settings.and_then(|mut s| {
                 s.once = true;
+                // Holds on the instance name apply to this dashboard's unlocks too.
+                s.target_name.get_or_insert_with(|| src.name.clone());
                 Ctx::new(s, logger.clone(), Mode::Status)
             })),
         };
@@ -1585,11 +1670,30 @@ pub fn run(
         anyhow::bail!(msg);
     }
 
+    let store = HoldStore::new(hold::dir_from(
+        opts.holds_dir.as_deref(),
+        std::env::var("HOLDS_DIR").ok(),
+    ));
+    {
+        let (tx, store) = (tx.clone(), store.clone());
+        thread::spawn(move || {
+            loop {
+                if let Some(holds) = load_holds(&store)
+                    && tx.send(Msg::Holds(holds)).is_err()
+                {
+                    return;
+                }
+                thread::sleep(HOLDS_POLL);
+            }
+        });
+    }
     let has_extras = targets.iter().any(|t| !t.cmds.is_empty());
     let mut app = App {
+        holds_store: store,
         targets,
         list: ListState::default().with_selected(Some(0)),
         confirm: None,
+        confirm_release: None,
         refresh,
         quit: false,
         log_scroll: 0,
@@ -1748,6 +1852,11 @@ fn event_loop(
 
 impl App {
     /// Indexes of the targets matching the filter, in display order.
+    /// A yes/no question is on screen.
+    fn confirming(&self) -> bool {
+        self.confirm.is_some() || self.confirm_release.is_some()
+    }
+
     fn visible(&self) -> Vec<usize> {
         let f = self.filter.to_lowercase();
         (0..self.targets.len())
@@ -2012,7 +2121,7 @@ impl App {
     }
 
     fn vnc_obscured(&self) -> bool {
-        self.confirm.is_some() || self.help || self.info || self.filtering
+        self.confirming() || self.help || self.info || self.filtering
     }
 
     fn draw_vnc_image(&mut self) {
@@ -2082,7 +2191,7 @@ impl App {
     /// keys (restart, release) work now, even when the command has ended.
     fn console_focus(&self) -> Option<(usize, usize)> {
         if self.focus != Focus::Extra
-            || self.confirm.is_some()
+            || self.confirming()
             || self.help
             || self.info
             || self.filtering
@@ -2253,6 +2362,15 @@ impl App {
             Msg::Busy(i, b) => self.targets[i].busy = b,
             Msg::Done(i, state) => self.targets[i].last_unlock = Some((Instant::now(), state)),
             Msg::Unit(i, unit) => self.targets[i].unit = unit,
+            Msg::Holds(holds) => {
+                for t in &mut self.targets {
+                    t.hold = holds
+                        .iter()
+                        .find(|h| h.target == t.name)
+                        .or_else(|| holds.iter().find(|h| h.target == t.host))
+                        .cloned();
+                }
+            }
             Msg::ExtraLine(i, c, run_id, line) => {
                 let shown = self.selected() == i && self.extra_c(i) == c;
                 let slot = &mut self.targets[i].extra[c];
@@ -2383,6 +2501,12 @@ impl App {
         if let Some((idx, force)) = self.confirm.take() {
             if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                 self.send(idx, Cmd::Unlock { force });
+            }
+            return;
+        }
+        if let Some(idx) = self.confirm_release.take() {
+            if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                self.hold_task(idx, true);
             }
             return;
         }
@@ -2529,8 +2653,38 @@ impl App {
             KeyCode::Char('S') if n > 0 && self.targets[sel].tx.is_some() => {
                 self.toggle_service(sel)
             }
+            // Holding only ever makes things safer, so it asks nothing.
+            KeyCode::Char('h') if n > 0 => self.hold_task(sel, false),
+            KeyCode::Char('H') if n > 0 => {
+                if self.targets[sel].hold.is_some() {
+                    self.confirm_release = Some(sel);
+                } else {
+                    self.hold_note(sel, "This target is not held");
+                }
+            }
             _ => {}
         }
+    }
+
+    fn hold_task(&mut self, i: usize, release: bool) {
+        let (store, name, tx) = (
+            self.holds_store.clone(),
+            self.targets[i].name.clone(),
+            self.msg_tx.clone(),
+        );
+        thread::spawn(move || hold_task(store, i, name, release, tx));
+    }
+
+    fn hold_note(&mut self, i: usize, note: &str) {
+        self.push_entry(
+            i,
+            Entry {
+                at: Timestamp::now(),
+                level: Level::Warning,
+                service: false,
+                message: note.into(),
+            },
+        );
     }
 
     /// Stop the target's service when it runs, else start it.
@@ -2657,6 +2811,17 @@ impl App {
             if matches!(m.kind, MouseEventKind::Down(_)) {
                 self.help = false;
                 self.info = false;
+            }
+            return;
+        }
+        if let Some(idx) = self.confirm_release {
+            if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.confirm_release = None;
+                if contains(self.hit.yes, x, y) {
+                    self.hold_task(idx, true);
+                } else if contains(self.hit.dialog, x, y) && !contains(self.hit.cancel, x, y) {
+                    self.confirm_release = Some(idx);
+                }
             }
             return;
         }
@@ -2897,7 +3062,7 @@ impl App {
                 )
                 .yellow(),
             )
-        } else if self.extra_full && self.confirm.is_none() {
+        } else if self.extra_full && !self.confirming() {
             Line::from(
                 pick(
                     footer.width,
@@ -2909,7 +3074,7 @@ impl App {
                 )
                 .dim(),
             )
-        } else if self.logs_full && self.confirm.is_none() {
+        } else if self.logs_full && !self.confirming() {
             Line::from(
                 pick(
                     footer.width,
@@ -2933,7 +3098,7 @@ impl App {
                 )
                 .yellow(),
             )
-        } else if self.confirm.is_some() {
+        } else if self.confirming() {
             Line::from(
                 pick(
                     footer.width,
@@ -2950,8 +3115,8 @@ impl App {
                 pick(
                     footer.width,
                     &[
-                        " Ctrl+P / switch host · ↑↓ next/previous host · ⇧↑↓/Tab focus pane · drag the border to resize · b host list · i details · r/R refresh · u unlock · F force · S service · l full-screen activity · C full-screen console · c next view · ? help · q quit",
-                        " Ctrl+P switch host · ↑↓ host · ⇧↑↓/Tab focus · i info · r/R refresh · u unlock · F force · S service · l log · C console · ? help · q quit",
+                        " Ctrl+P / switch host · ↑↓ next/previous host · ⇧↑↓/Tab focus pane · drag the border to resize · b host list · i details · r/R refresh · u unlock · F force · h hold · H release · S service · l full-screen activity · C full-screen console · c next view · ? help · q quit",
+                        " Ctrl+P switch host · ↑↓ host · ⇧↑↓/Tab focus · i info · r/R refresh · u unlock · F force · h hold · H release · S service · l log · C console · ? help · q quit",
                         " Ctrl+P switch · ↑↓ host · r refresh · u unlock · q quit",
                         " ^P · ↑↓ · r · u · q",
                     ],
@@ -2966,6 +3131,9 @@ impl App {
         }
         if let Some((idx, force)) = self.confirm {
             self.draw_confirm(f, idx, force);
+        }
+        if let Some(idx) = self.confirm_release {
+            self.draw_confirm_release(f, idx);
         }
         if self.info && !self.visible().is_empty() {
             self.draw_info(f, self.selected());
@@ -2995,6 +3163,14 @@ impl App {
             ("u", "unlock the selected target (asks first)"),
             ("F", "force unlock (skips integrity and host-key checks)"),
             ("S", "stop the target's service, or start it when stopped"),
+            (
+                "h",
+                "hold the target: no passphrase is sent to it until released",
+            ),
+            (
+                "H",
+                "release the hold (asks first; needs the admin helper group)",
+            ),
             ("l", "activity full screen (l or Esc goes back)"),
             ("C", "console (extra command) full screen"),
             ("c", "next console command"),
@@ -3260,6 +3436,21 @@ impl App {
                 Span::styled(v, style),
             ])
         };
+        if let Some(h) = &t.hold {
+            lines.push(Line::from(Span::styled(
+                format!("⊘ ON HOLD: no passphrase is sent to this target ({})", h.by),
+                Style::new().light_red().bold(),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "since {}: {}",
+                    hold::display_safe(&h.since, 40),
+                    hold::display_safe(&h.reason, 200)
+                ),
+                Style::new().light_red(),
+            )));
+            lines.push(Line::default());
+        }
         if let Some(w) = t.unit.as_ref().and_then(UnitInfo::warning) {
             lines.push(Line::from(Span::styled(
                 format!(
@@ -3628,6 +3819,62 @@ impl App {
         }
     }
 
+    fn draw_confirm_release(&mut self, f: &mut Frame, idx: usize) {
+        let t = &self.targets[idx];
+        let area = centered(f.area(), 64, 11);
+        let mut lines = vec![Line::from(format!(
+            "Release the hold on {} ({})?",
+            t.name, t.host
+        ))];
+        if let Some(h) = &t.hold {
+            lines.push(Line::from(format!(
+                "Held since {} by {}: {}",
+                hold::display_safe(&h.since, 40),
+                hold::display_safe(&h.by, 48),
+                hold::display_safe(&h.reason, 160)
+            )));
+        }
+        lines.push(Line::default());
+        lines.push(Line::from(
+            "Afterwards the passphrase is sent again as soon as the target waits for it."
+                .red()
+                .bold(),
+        ));
+        lines.push(Line::default());
+        lines.push(Line::from("y = yes, any other key = cancel".bold()));
+        let inner = Rect::new(
+            area.x + 1,
+            area.y + area.height.saturating_sub(2),
+            area.width.saturating_sub(2),
+            1,
+        );
+        self.hit.dialog = area;
+        self.hit.yes = Rect::new(inner.x + 1, inner.y, 9.min(inner.width), 1);
+        self.hit.cancel = Rect::new(
+            self.hit.yes.x + self.hit.yes.width + 2,
+            inner.y,
+            10.min(inner.width.saturating_sub(11)),
+            1,
+        );
+        f.render_widget(Clear, area);
+        f.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+                Block::bordered()
+                    .title(" Release hold ")
+                    .border_style(Style::new().red()),
+            ),
+            area,
+        );
+        f.render_widget(
+            Span::styled(" [ Yes ] ", Style::new().black().on_green().bold()),
+            self.hit.yes,
+        );
+        f.render_widget(
+            Span::styled(" [ Cancel ] ", Style::new().black().on_gray().bold()),
+            self.hit.cancel,
+        );
+    }
+
     fn draw_confirm(&mut self, f: &mut Frame, idx: usize, force: bool) {
         let t = &self.targets[idx];
         let area = centered(f.area(), 64, if force { 11 } else { 9 });
@@ -3713,6 +3960,18 @@ fn pick<'a>(width: u16, options: &[&'a str]) -> &'a str {
 }
 
 fn summary(t: &Target) -> (&'static str, String, Color) {
+    // A hold outranks whatever the target is doing: it is why nothing is sent.
+    if let Some(h) = &t.hold {
+        return (
+            "⊘",
+            format!(
+                "ON HOLD since {}: {}",
+                hold::display_safe(&h.since, 40),
+                hold::display_safe(&h.reason, 80)
+            ),
+            Color::LightRed,
+        );
+    }
     if t.error.is_some() {
         return ("✖", "config error".into(), Color::Red);
     }
@@ -3836,10 +4095,13 @@ mod tests {
                     tx: None,
                     cmds: Vec::new(),
                     extra: Vec::new(),
+                    hold: None,
                 })
                 .collect(),
             list: ListState::default().with_selected(Some(0)),
             confirm: None,
+            confirm_release: None,
+            holds_store: HoldStore::new("/nonexistent/holds"),
             refresh: Duration::from_secs(30),
             quit: false,
             log_scroll: 0,
@@ -4274,6 +4536,60 @@ mod tests {
         a.targets[0].unit.as_mut().unwrap().load = "not-found".into();
         a.key(KeyCode::Char('S'), KeyModifiers::NONE);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn h_holds_a_target_and_it_is_shown_prominently_until_released() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut a = app(2);
+        a.msg_tx = tx;
+        a.holds_store = HoldStore::new(tmp.path().join("holds"));
+        a.key(KeyCode::Char('h'), KeyModifiers::NONE);
+        pump(&mut a, &rx, |a| a.targets[0].hold.is_some());
+        assert!(a.targets[1].hold.is_none());
+        assert_eq!(
+            a.holds_store.status("host0"),
+            hold::Status::Held(a.targets[0].hold.clone().unwrap())
+        );
+        let (icon, label, _) = summary(&a.targets[0]);
+        assert_eq!(icon, "⊘");
+        assert!(label.contains("ON HOLD") && label.contains("held from the dashboard"));
+        let screen = render(&mut a, 120, 30);
+        assert!(screen.contains("ON HOLD"), "{screen}");
+        a.key(KeyCode::Char('i'), KeyModifiers::NONE);
+        let screen = render(&mut a, 120, 40);
+        assert!(screen.contains("no passphrase is sent"), "{screen}");
+        a.key(KeyCode::Esc, KeyModifiers::NONE);
+        // Releasing asks first, and only `y` does it.
+        a.key(KeyCode::Char('H'), KeyModifiers::NONE);
+        assert!(a.confirm_release.is_some());
+        a.key(KeyCode::Char('n'), KeyModifiers::NONE);
+        assert!(a.confirm_release.is_none());
+        assert!(a.holds_store.status("host0").blocks());
+        a.key(KeyCode::Char('H'), KeyModifiers::NONE);
+        let screen = render(&mut a, 120, 30);
+        assert!(screen.contains("Release the hold"), "{screen}");
+        a.key(KeyCode::Char('y'), KeyModifiers::NONE);
+        pump(&mut a, &rx, |a| a.targets[0].hold.is_none());
+        assert_eq!(a.holds_store.status("host0"), hold::Status::Free);
+        // Nothing to release: a note, no question.
+        a.key(KeyCode::Char('H'), KeyModifiers::NONE);
+        assert!(a.confirm_release.is_none());
+    }
+
+    #[test]
+    fn a_hold_by_the_host_name_marks_the_target_too() {
+        let mut a = app(1);
+        a.apply(Msg::Holds(vec![Hold {
+            target: "h0.example".into(),
+            reason: "r".into(),
+            by: "b".into(),
+            since: "s".into(),
+        }]));
+        assert!(a.targets[0].hold.is_some());
+        a.apply(Msg::Holds(Vec::new()));
+        assert!(a.targets[0].hold.is_none());
     }
 
     #[test]
