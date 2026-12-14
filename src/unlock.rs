@@ -125,6 +125,11 @@ pub fn cryptsetup_device(unit_text: &str) -> Option<String> {
 
 impl Ctx {
     fn passphrase_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        // Every way of sending the passphrase gets it here: the last place to
+        // refuse when the target is on hold, whatever the caller checked.
+        if let Some(why) = self.hold_status().describe() {
+            bail!("not sending the passphrase to {}: {why}", self.s.hostname);
+        }
         let p = self
             .passphrase
             .as_ref()
@@ -157,6 +162,11 @@ impl Ctx {
     /// Send the passphrase. On failure the error names the last line the
     /// target printed.
     pub fn unlock(&self) -> Result<()> {
+        // Refuse before any connection is made: some methods log in several
+        // times before the passphrase is due.
+        if let Some(why) = self.hold_status().describe() {
+            bail!("not unlocking {}: {why}", self.s.hostname);
+        }
         match self.s.luks_type {
             LuksType::Raw => self.unlock_stdin(None),
             LuksType::LuksMount => self.unlock_stdin(Some("luks-mount")),
@@ -350,6 +360,71 @@ fn nonce() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hold::HoldStore;
+    use crate::log::Logger;
+    use crate::settings::{GlobalOpts, Settings};
+
+    /// A context for a target on a name nothing resolves, with its holds in
+    /// a throwaway directory. Nothing here connects anywhere: a held target
+    /// is refused before the first `ssh`.
+    fn held_ctx(luks_type: &str, extra: &[(&str, &str)]) -> (Ctx, HoldStore, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let holds = tmp.path().join("holds");
+        let mut env = vec![
+            ("SSH_HOSTNAME".to_string(), "target.invalid".to_string()),
+            ("LUKS_TYPE".to_string(), luks_type.to_string()),
+            ("HOLDS_DIR".to_string(), holds.display().to_string()),
+            ("TMPDIR".to_string(), tmp.path().display().to_string()),
+            ("SSH_KEY".to_string(), "/dev/null".to_string()),
+            (
+                "LUKS_PASSPHRASE".to_string(),
+                "synthetic-secret".to_string(),
+            ),
+        ];
+        env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let settings = Settings::resolve(&GlobalOpts::default(), &|k| {
+            env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        })
+        .unwrap();
+        let mut ctx = Ctx::new(settings, Logger::stderr(false), crate::ctx::Mode::Run).unwrap();
+        ctx.load_passphrase().unwrap();
+        (ctx, HoldStore::new(holds), tmp)
+    }
+
+    #[test]
+    fn a_held_target_is_refused_by_every_unlock_method() {
+        for luks_type in ["raw", "luks-mount", "systemd-tool", "systemd"] {
+            let (ctx, store, _tmp) = held_ctx(luks_type, &[]);
+            store.hold("target.invalid", Some("cloned"), None).unwrap();
+            let err = ctx.unlock().unwrap_err().to_string();
+            assert!(err.contains("on hold") && err.contains("cloned"), "{err}");
+            // The passphrase itself is also withheld.
+            let err = ctx.passphrase_bytes().unwrap_err().to_string();
+            assert!(err.contains("on hold"), "{luks_type}: {err}");
+            assert!(!err.contains("synthetic-secret"));
+        }
+    }
+
+    #[test]
+    fn a_hold_under_the_instance_name_counts_too() {
+        let (ctx, store, _tmp) = held_ctx("raw", &[("TARGET_NAME", "rofl-10")]);
+        assert!(!ctx.hold_status().blocks());
+        store.hold("rofl-10", None, None).unwrap();
+        assert!(ctx.hold_status().blocks());
+        assert!(ctx.passphrase_bytes().is_err());
+        store.release("rofl-10").unwrap();
+        assert!(ctx.passphrase_bytes().is_ok());
+    }
+
+    #[test]
+    fn a_hold_file_that_cannot_be_read_fails_closed() {
+        let (ctx, store, _tmp) = held_ctx("raw", &[]);
+        std::fs::create_dir_all(store.dir()).unwrap();
+        std::fs::write(store.dir().join("target.invalid.json"), b"garbage").unwrap();
+        let err = ctx.unlock().unwrap_err().to_string();
+        assert!(err.contains("cannot be read"), "{err}");
+        assert!(ctx.passphrase_bytes().is_err());
+    }
 
     #[test]
     fn sanitize_strips_noise_and_secret() {

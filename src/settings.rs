@@ -322,6 +322,14 @@ pub struct GlobalOpts {
         help_heading = "Notifications"
     )]
     pub email_subject: Option<String>,
+
+    /// Directory of the per-target holds [env: HOLDS_DIR, default: /var/lib/luks-ssh-unlock/holds]
+    #[arg(long, global = true, value_name = "DIR", help_heading = "Holds")]
+    pub holds_dir: Option<String>,
+
+    /// Name this target is held under, besides its host [env: TARGET_NAME]
+    #[arg(long, global = true, value_name = "NAME", help_heading = "Holds")]
+    pub target_name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -445,6 +453,10 @@ pub struct Settings {
     pub healthcheck: Healthcheck,
     pub initrd: InitrdCheck,
     pub notify: Notifications,
+    /// Where holds are kept, and the instance name a hold may name this
+    /// target by (the host name is always checked too).
+    pub holds_dir: PathBuf,
+    pub target_name: Option<String>,
 }
 
 /// Values that mean "off" for boolean environment variables. The shell
@@ -662,6 +674,10 @@ impl Settings {
                 email_subject: val(&opts.email_subject, "EMAIL_SUBJECT"),
                 msmtp_account: val(&opts.msmtp_email_account, "MSMTP_ACCOUNT"),
             },
+            holds_dir: PathBuf::from(
+                val(&opts.holds_dir, "HOLDS_DIR").unwrap_or(crate::hold::DEFAULT_DIR.into()),
+            ),
+            target_name: val(&opts.target_name, "TARGET_NAME"),
             hostname,
         })
     }

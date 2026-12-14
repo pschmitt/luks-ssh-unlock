@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use crate::ctx::{Ctx, Mode};
 use crate::daemon::State;
+use crate::hold::{HoldError, HoldStore};
 use crate::log::Logger;
 use crate::process;
 use crate::settings::{GlobalOpts, Notifications, Settings};
@@ -51,7 +52,12 @@ const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Settings keys that are never answered from the configuration, because
 /// they would move where scratch files go or where a credential is read.
-const IGNORED_KEYS: &[&str] = &["CREDENTIALS_DIRECTORY", "TMPDIR"];
+const IGNORED_KEYS: &[&str] = &[
+    "CREDENTIALS_DIRECTORY",
+    "TMPDIR",
+    "HOLDS_DIR",
+    "TARGET_NAME",
+];
 
 /// Longest accepted host name, user name or alias.
 const MAX_IDENTIFIER: usize = 255;
@@ -71,6 +77,7 @@ pub struct SystemBackend {
     env: Environment,
     scratch: PathBuf,
     default_script: Option<PathBuf>,
+    holds: HoldStore,
 }
 
 impl SystemBackend {
@@ -80,8 +87,17 @@ impl SystemBackend {
     /// `scratch` is a directory owned by root where per-call scratch files
     /// (copies of keys, inline known_hosts) are made, and `default_script`
     /// the checksum script to use when a configuration names none.
-    pub fn new(scratch: PathBuf, default_script: Option<PathBuf>) -> Result<Self, Failure> {
-        Self::build(0, std::env::vars_os(), scratch, default_script)
+    ///
+    /// `holds_dir` is where holds are kept: the one the unit names, never
+    /// one a configuration or a caller does.
+    pub fn new(
+        scratch: PathBuf,
+        default_script: Option<PathBuf>,
+        holds_dir: PathBuf,
+    ) -> Result<Self, Failure> {
+        let mut backend = Self::build(0, std::env::vars_os(), scratch, default_script)?;
+        backend.holds = HoldStore::new(holds_dir);
+        Ok(backend)
     }
 
     fn build(
@@ -97,6 +113,7 @@ impl SystemBackend {
             env,
             scratch,
             default_script,
+            holds: HoldStore::system(),
         })
     }
 
@@ -133,6 +150,10 @@ impl SystemBackend {
         s.initrd.dir = None;
         s.initrd.script = script.clone().unwrap_or_default();
         s.tmpdir = self.scratch.clone();
+        // Holds are the helper's own: the configuration cannot move them, and
+        // the target is held under the name its configuration has here.
+        s.holds_dir = self.holds.dir().to_path_buf();
+        s.target_name = Some(config.target().as_str().to_string());
 
         identifiers(&s)?;
         self.scratch_dir()?;
@@ -355,6 +376,43 @@ impl Backend for SystemBackend {
             Err(Failure::Operation)
         }
     }
+
+    fn hold(
+        &mut self,
+        target: &Target,
+        reason: Option<&str>,
+        by: Option<&str>,
+    ) -> Result<Outcome, Failure> {
+        let placed = self
+            .holds
+            .hold(target.as_str(), reason, by)
+            .map_err(Self::hold_failure)?;
+        Ok(Outcome::Hold { already: !placed })
+    }
+
+    fn release(&mut self, target: &Target) -> Result<Outcome, Failure> {
+        let released = self
+            .holds
+            .release(target.as_str())
+            .map_err(Self::hold_failure)?;
+        Ok(Outcome::Release { released })
+    }
+
+    fn holds(&mut self) -> Result<Outcome, Failure> {
+        let mut holds = self.holds.list().map_err(Self::hold_failure)?;
+        for h in &mut holds {
+            h.reason = crate::hold::display_safe(&h.reason, crate::hold::MAX_REASON);
+            h.by = crate::hold::display_safe(&h.by, 96);
+        }
+        Ok(Outcome::Holds { holds })
+    }
+}
+
+impl SystemBackend {
+    fn hold_failure(e: HoldError) -> Failure {
+        eprintln!("helper: hold store: {e}");
+        Failure::Operation
+    }
 }
 
 /// A path the configuration names that the helper will not use. Why goes to
@@ -385,6 +443,7 @@ fn observed(state: State) -> Observed {
         State::ChecksumFailed => Observed::ChecksumFailed,
         State::UnlockFailed => Observed::UnlockFailed,
         State::Unlocked => Observed::Unlocked,
+        State::Held => Observed::Held,
     }
 }
 
@@ -410,9 +469,11 @@ fn unlock_integrity(state: State, forced: bool, baseline: bool) -> Integrity {
         State::ChecksumFailed => Integrity::Failed,
         State::Initrd | State::UnlockFailed | State::Unlocked if baseline => Integrity::Verified,
         State::Initrd | State::UnlockFailed | State::Unlocked => Integrity::NotConfigured,
-        State::Booted | State::Unreachable | State::NotInitrd | State::InitrdSshFailed => {
-            Integrity::NotApplicable
-        }
+        State::Booted
+        | State::Unreachable
+        | State::NotInitrd
+        | State::InitrdSshFailed
+        | State::Held => Integrity::NotApplicable,
     }
 }
 
@@ -608,6 +669,45 @@ mod tests {
                 (observed, integrity)
             );
         }
+    }
+
+    #[test]
+    fn the_real_backend_keeps_holds_in_its_own_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut backend = SystemBackend::build(
+            euid(),
+            [(OsString::from("PATH"), OsString::from("/nonexistent"))],
+            tmp.path().join("scratch"),
+            None,
+        )
+        .unwrap();
+        backend.holds = HoldStore::new(tmp.path().join("holds"));
+        let t = Target::parse("alpha").unwrap();
+        assert_eq!(
+            backend.hold(&t, Some("cloned"), Some("w (uid 5)")),
+            Ok(Outcome::Hold { already: false })
+        );
+        assert_eq!(
+            backend.hold(&t, Some("again"), None),
+            Ok(Outcome::Hold { already: true })
+        );
+        let Ok(Outcome::Holds { holds }) = backend.holds() else {
+            panic!("no list")
+        };
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].reason, "cloned");
+        assert_eq!(holds[0].by, "w (uid 5)");
+        assert_eq!(backend.release(&t), Ok(Outcome::Release { released: true }));
+        assert_eq!(
+            backend.release(&t),
+            Ok(Outcome::Release { released: false })
+        );
+    }
+
+    #[test]
+    fn a_configuration_cannot_move_the_holds_or_rename_the_target() {
+        assert!(IGNORED_KEYS.contains(&"HOLDS_DIR"));
+        assert!(IGNORED_KEYS.contains(&"TARGET_NAME"));
     }
 
     #[test]
@@ -908,6 +1008,7 @@ exit 0
         let policy = Policy {
             allow_force: true,
             allow_service: true,
+            allow_release: true,
         };
         let mut out = Vec::new();
         match SystemBackend::build(

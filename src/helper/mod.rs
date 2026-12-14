@@ -52,6 +52,9 @@ pub struct Policy {
     pub allow_force: bool,
     /// Allow `service` (start/stop of the target's own unit).
     pub allow_service: bool,
+    /// Allow `release` (lifting a hold). Placing and listing holds is always
+    /// allowed.
+    pub allow_release: bool,
 }
 
 /// The privileged operations, behind a trait so that the request handling is
@@ -67,6 +70,17 @@ pub trait Backend {
     fn unlock(&mut self, config: &TrustedConfig, force: bool) -> Result<Outcome, Failure>;
     /// Start or stop `luks-ssh-unlock-NAME.service`.
     fn service(&mut self, target: &Target, action: ServiceAction) -> Result<Outcome, Failure>;
+    /// Place a hold on a target (which need not have a configuration here).
+    fn hold(
+        &mut self,
+        target: &Target,
+        reason: Option<&str>,
+        by: Option<&str>,
+    ) -> Result<Outcome, Failure>;
+    /// Lift a hold.
+    fn release(&mut self, target: &Target) -> Result<Outcome, Failure>;
+    /// List the holds.
+    fn holds(&mut self) -> Result<Outcome, Failure>;
 }
 
 /// Serve one session: read requests from `input`, answer on `output`, until
@@ -143,7 +157,30 @@ fn handle(
                 "service control is not allowed in this session",
             );
         }
+        Request::Release { .. } if !policy.allow_release => {
+            return Response::error(
+                Some(id),
+                ErrorCode::Denied,
+                "releasing a hold is not allowed in this session",
+            );
+        }
         _ => {}
+    }
+    // Holds need no target configuration: a hold may name a target this host
+    // knows nothing about yet.
+    let held = match &envelope.request {
+        Request::Hold { name, reason, by } => {
+            if let Err(e) = crate::hold::check_text(reason.as_deref(), by.as_deref()) {
+                return Response::error(Some(id), ErrorCode::BadRequest, e.to_string());
+            }
+            Some(backend.hold(name, reason.as_deref(), by.as_deref()))
+        }
+        Request::Release { name } => Some(backend.release(name)),
+        Request::Holds {} => Some(backend.holds()),
+        _ => None,
+    };
+    if let Some(result) = held {
+        return finish(id, result);
     }
     if matches!(envelope.request, Request::List {}) {
         return match root.list() {
@@ -170,7 +207,7 @@ fn handle(
     | Request::UnlockForce { name, .. }
     | Request::Service { name, .. }) = &envelope.request
     else {
-        unreachable!("list was handled above");
+        unreachable!("list and holds were handled above");
     };
     let config = match root.load(name) {
         Ok(config) => config,
@@ -181,8 +218,14 @@ fn handle(
         Request::Unlock { .. } => backend.unlock(&config, false),
         Request::UnlockForce { .. } => backend.unlock(&config, true),
         Request::Service { action, .. } => backend.service(config.target(), action),
-        Request::List {} => unreachable!(),
+        Request::List {} | Request::Hold { .. } | Request::Release { .. } | Request::Holds {} => {
+            unreachable!()
+        }
     };
+    finish(id, result)
+}
+
+fn finish(id: u64, result: Result<Outcome, Failure>) -> Response {
     match result.map(serde_json::to_value) {
         Ok(Ok(data)) => Response::Ok { id, data },
         Ok(Err(_)) => Response::error(Some(id), ErrorCode::Internal, "could not encode the result"),
@@ -320,6 +363,23 @@ mod tests {
         fn service(&mut self, t: &Target, a: ServiceAction) -> Result<Outcome, Failure> {
             self.answer(format!("service {t} {a:?}"))
         }
+        fn hold(
+            &mut self,
+            t: &Target,
+            reason: Option<&str>,
+            by: Option<&str>,
+        ) -> Result<Outcome, Failure> {
+            self.calls.push(format!("hold {t} {reason:?} {by:?}"));
+            Ok(Outcome::Hold { already: false })
+        }
+        fn release(&mut self, t: &Target) -> Result<Outcome, Failure> {
+            self.calls.push(format!("release {t}"));
+            Ok(Outcome::Release { released: true })
+        }
+        fn holds(&mut self) -> Result<Outcome, Failure> {
+            self.calls.push("holds".into());
+            Ok(Outcome::Holds { holds: Vec::new() })
+        }
     }
 
     struct Fixture {
@@ -374,6 +434,7 @@ mod tests {
         Policy {
             allow_force: true,
             allow_service: true,
+            allow_release: true,
         }
     }
 
@@ -383,9 +444,76 @@ mod tests {
             Policy::default(),
             Policy {
                 allow_force: false,
-                allow_service: false
+                allow_service: false,
+                allow_release: false,
             }
         );
+    }
+
+    #[test]
+    fn holds_can_be_placed_and_listed_by_a_basic_session_but_not_released() {
+        let f = fixture();
+        let mut m = Mock::default();
+        let r = f.session(
+            Policy::default(),
+            &mut m,
+            concat!(
+                r#"{"id":1,"request":{"verb":"hold","name":"unconfigured","reason":"cloned","by":"maoline"}}"#,
+                "\n",
+                r#"{"id":2,"request":{"verb":"holds"}}"#,
+                "\n",
+                r#"{"id":3,"request":{"verb":"release","name":"unconfigured"}}"#,
+                "\n",
+            ),
+        );
+        assert_eq!(r[0]["status"], "ok");
+        assert_eq!(r[0]["data"], json!({"kind": "hold", "already": false}));
+        assert_eq!(r[1]["status"], "ok");
+        assert_eq!(r[1]["data"]["kind"], "holds");
+        assert_eq!(r[2]["status"], "error");
+        assert_eq!(r[2]["code"], "denied");
+        assert_eq!(
+            m.calls,
+            [
+                "hold unconfigured Some(\"cloned\") Some(\"maoline\")",
+                "holds"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_admin_session_may_release() {
+        let f = fixture();
+        let mut m = Mock::default();
+        let r = f.session(
+            all(),
+            &mut m,
+            concat!(r#"{"id":1,"request":{"verb":"release","name":"a"}}"#, "\n"),
+        );
+        assert_eq!(r[0]["data"], json!({"kind": "release", "released": true}));
+        assert_eq!(m.calls, ["release a"]);
+    }
+
+    #[test]
+    fn bad_hold_requests_never_reach_the_backend() {
+        let f = fixture();
+        let mut m = Mock::default();
+        let long = "x".repeat(crate::hold::MAX_REASON + 1);
+        let long_by = "x".repeat(crate::hold::MAX_BY + 1);
+        let lines = [
+            r#"{"id":1,"request":{"verb":"hold","name":"../etc"}}"#.to_string(),
+            r#"{"id":2,"request":{"verb":"hold","name":"a/b"}}"#.to_string(),
+            r#"{"id":3,"request":{"verb":"hold","name":"a","reason":"two\nlines"}}"#.to_string(),
+            format!(r#"{{"id":4,"request":{{"verb":"hold","name":"a","reason":"{long}"}}}}"#),
+            format!(r#"{{"id":5,"request":{{"verb":"hold","name":"a","by":"{long_by}"}}}}"#),
+            r#"{"id":6,"request":{"verb":"hold","name":"a","path":"/etc"}}"#.to_string(),
+            r#"{"id":7,"request":{"verb":"release","name":".."}}"#.to_string(),
+            r#"{"id":8,"request":{"verb":"holds","name":"a"}}"#.to_string(),
+        ];
+        let r = f.session(all(), &mut m, &(lines.join("\n") + "\n"));
+        assert_eq!(r.len(), 8);
+        assert!(r.iter().all(|v| v["code"] == "bad_request"), "{r:?}");
+        assert!(m.calls.is_empty());
     }
 
     #[test]
@@ -438,6 +566,7 @@ mod tests {
             Policy {
                 allow_force: true,
                 allow_service: false,
+                allow_release: false,
             },
             &mut m,
             &format!("{}\n", req.replace("nonexistent", "a")),

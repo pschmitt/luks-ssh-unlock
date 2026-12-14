@@ -8,6 +8,7 @@ mod daemon;
 mod dhcp;
 mod elevate;
 mod helper;
+mod hold;
 mod log;
 mod notify;
 mod probe;
@@ -69,6 +70,28 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Put a target on hold: no passphrase is sent to it until it is released
+    Hold {
+        /// Target name (the NixOS instance name, or the host name)
+        target: String,
+        /// Why the target is held
+        #[arg(long)]
+        reason: Option<String>,
+        /// Who or what places the hold [default: the invoking user]
+        #[arg(long)]
+        by: Option<String>,
+    },
+    /// Lift the hold of a target
+    Release {
+        /// Target name
+        target: String,
+    },
+    /// List the held targets
+    Holds {
+        /// Print the holds as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Interactive dashboard of all targets (default without any argument)
     #[command(visible_alias = "ui")]
     Tui {
@@ -110,13 +133,17 @@ enum Cmd {
 enum HelperCmd {
     /// Answer the requests of one connection
     Serve {
-        /// What the connection may do: `basic` (list, probe, unlock) or
-        /// `admin` (also forced unlock and service start and stop)
+        /// What the connection may do: `basic` (list, probe, unlock, place
+        /// and list holds) or `admin` (also forced unlock, service start and
+        /// stop, and releasing holds)
         #[arg(long, value_enum)]
         policy: HelperPolicy,
         /// The initrd checksum program for configurations that name none
         #[arg(long, value_name = "PATH")]
         checksum_script: Option<PathBuf>,
+        /// Where holds are kept
+        #[arg(long, value_name = "DIR", default_value = hold::DEFAULT_DIR)]
+        holds_dir: PathBuf,
     },
 }
 
@@ -173,6 +200,13 @@ fn process_env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
+fn hold_store(opts: &GlobalOpts) -> hold::HoldStore {
+    hold::HoldStore::new(hold::dir_from(
+        opts.holds_dir.as_deref(),
+        process_env("HOLDS_DIR"),
+    ))
+}
+
 fn context(opts: &GlobalOpts, mode: Mode) -> Result<Ctx> {
     let settings = Settings::resolve(opts, &process_env).map_err(|e| Exit(2, format!("{e:#}")))?;
     let log = Logger::stderr(settings.debug);
@@ -212,6 +246,19 @@ fn real_main() -> Result<bool> {
             } else {
                 ctx.run_forever().map(|()| true)
             }
+        }
+        Cmd::Hold { target, reason, by } => {
+            elevate::forbid();
+            let store = hold_store(&cli.opts);
+            hold::cli::hold(&store, &target, reason.as_deref(), by.as_deref())
+        }
+        Cmd::Release { target } => {
+            elevate::forbid();
+            hold::cli::release(&hold_store(&cli.opts), &target)
+        }
+        Cmd::Holds { json } => {
+            elevate::forbid();
+            hold::cli::list(&hold_store(&cli.opts), json)
         }
         Cmd::Status { json } => {
             let mut ctx = context(&cli.opts, Mode::Status)?;
@@ -338,15 +385,17 @@ fn real_main() -> Result<bool> {
         Cmd::Helper(HelperCmd::Serve {
             policy,
             checksum_script,
+            holds_dir,
         }) => {
             let policy = match policy {
                 HelperPolicy::Basic => helper::Policy::default(),
                 HelperPolicy::Admin => helper::Policy {
                     allow_force: true,
                     allow_service: true,
+                    allow_release: true,
                 },
             };
-            helper::server::run_stdio(policy, checksum_script)
+            helper::server::run_stdio(policy, checksum_script, holds_dir)
                 .map_err(|e| Exit(1, format!("helper: {e}")))?;
             Ok(true)
         }

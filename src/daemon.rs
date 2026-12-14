@@ -34,6 +34,8 @@ pub enum State {
     UnlockFailed,
     /// The passphrase was accepted.
     Unlocked,
+    /// The target is on hold: nothing is sent, whatever it is waiting for.
+    Held,
 }
 
 impl State {
@@ -132,6 +134,17 @@ impl Ctx {
                 None,
                 &format!("{host} is waiting in its initrd for the LUKS passphrase"),
             );
+        }
+
+        // A hold is checked before anything else decides to send: not even a
+        // forced unlock goes past it.
+        if let Some(why) = self.hold_status().describe() {
+            let msg = format!(
+                "Not unlocking {host}: it is {why}. Release it with `luks-ssh-unlock release NAME`.{}",
+                self.retry_hint()
+            );
+            self.transition(State::Held, Level::Warning, Some(Event::Warning), &msg);
+            return Ok(State::Held);
         }
 
         if self.force {

@@ -24,6 +24,7 @@ use super::MAX_RESPONSE;
 use super::reply::Outcome;
 use super::request::{ErrorCode, Frame, ServiceAction, Target, read_frame};
 use super::server::peer_of;
+use crate::hold::{self, Hold};
 
 /// The socket for the verbs that cannot change what a unlock verifies.
 pub const BASIC_SOCKET: &str = "/run/luks-ssh-unlock/basic.sock";
@@ -253,6 +254,68 @@ impl Client {
         }
     }
 
+    /// Place a hold. Allowed on the basic socket. `true` when it was placed,
+    /// `false` when the target was already held (that hold stays).
+    pub fn hold(
+        &self,
+        name: &str,
+        reason: Option<&str>,
+        by: Option<&str>,
+    ) -> Result<bool, ClientError> {
+        let name = target(name)?;
+        let mut request = json!({"verb": "hold", "name": name.as_str()});
+        if let Some(reason) = reason {
+            request["reason"] = json!(reason);
+        }
+        if let Some(by) = by {
+            request["by"] = json!(by);
+        }
+        // Placing a hold twice is harmless, so a dropped connection is retried.
+        let data = self.call(request, Needs::Basic.retried(), Duration::from_secs(20))?;
+        match outcome(data, |o| matches!(o, Outcome::Hold { .. }))? {
+            Outcome::Hold { already } => Ok(!already),
+            _ => Err(ClientError::Protocol),
+        }
+    }
+
+    /// Lift a hold. Needs the admin socket. `false` when there was none.
+    pub fn release(&self, name: &str) -> Result<bool, ClientError> {
+        let name = target(name)?;
+        let data = self.call(
+            json!({"verb": "release", "name": name.as_str()}),
+            Needs::Admin,
+            Duration::from_secs(20),
+        )?;
+        match outcome(data, |o| matches!(o, Outcome::Release { .. }))? {
+            Outcome::Release { released } => Ok(released),
+            _ => Err(ClientError::Protocol),
+        }
+    }
+
+    /// The holds, with their text made safe to show.
+    pub fn holds(&self) -> Result<Vec<Hold>, ClientError> {
+        let data = self.call(
+            json!({"verb": "holds"}),
+            Needs::Basic.retried(),
+            Duration::from_secs(20),
+        )?;
+        match outcome(data, |o| matches!(o, Outcome::Holds { .. }))? {
+            Outcome::Holds { holds } => holds
+                .into_iter()
+                .map(|h| {
+                    Target::parse(&h.target).map_err(|_| ClientError::Protocol)?;
+                    Ok(Hold {
+                        target: h.target,
+                        reason: hold::display_safe(&h.reason, hold::MAX_REASON),
+                        by: hold::display_safe(&h.by, 96),
+                        since: hold::display_safe(&h.since, 40),
+                    })
+                })
+                .collect(),
+            _ => Err(ClientError::Protocol),
+        }
+    }
+
     fn call(&self, request: Value, needs: Needs, timeout: Duration) -> Result<Value, ClientError> {
         // Only a request that reads may be sent again: a dropped connection
         // was never served, but an unlock or a service action is not risked.
@@ -459,6 +522,27 @@ mod tests {
         fn service(&mut self, _: &Target, action: ServiceAction) -> Result<Outcome, Failure> {
             Ok(Outcome::Service { action, done: true })
         }
+        fn hold(
+            &mut self,
+            _: &Target,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<Outcome, Failure> {
+            Ok(Outcome::Hold { already: false })
+        }
+        fn release(&mut self, _: &Target) -> Result<Outcome, Failure> {
+            Ok(Outcome::Release { released: true })
+        }
+        fn holds(&mut self) -> Result<Outcome, Failure> {
+            Ok(Outcome::Holds {
+                holds: vec![Hold {
+                    target: "alpha".into(),
+                    reason: "bad\x1b[2J".into(),
+                    by: "me".into(),
+                    since: "now".into(),
+                }],
+            })
+        }
     }
 
     struct Env {
@@ -493,6 +577,7 @@ mod tests {
                 Policy {
                     allow_force: true,
                     allow_service: true,
+                    allow_release: true,
                 },
             ),
         ] {
@@ -583,6 +668,26 @@ mod tests {
                 .unwrap_err(),
             ClientError::Denied
         );
+    }
+
+    #[test]
+    fn a_basic_client_may_hold_and_list_but_not_release() {
+        let env = env();
+        let basic_only = Client::with_paths(env.basic.clone(), env.basic.clone(), euid());
+        assert_eq!(
+            basic_only.hold("alpha", Some("cloned"), Some("w")),
+            Ok(true)
+        );
+        let holds = basic_only.holds().unwrap();
+        assert_eq!(holds[0].target, "alpha");
+        // What the helper said is made safe before it is shown.
+        assert!(!holds[0].reason.contains('\x1b'));
+        assert_eq!(
+            basic_only.release("alpha").unwrap_err(),
+            ClientError::Denied
+        );
+        // The admin socket releases.
+        assert_eq!(client(&env).release("alpha"), Ok(true));
     }
 
     #[test]

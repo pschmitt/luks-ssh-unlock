@@ -142,6 +142,8 @@ fn worker(spec: Spec, client: Client, log: Logger, rx: Receiver<Cmd>, tx: Sender
                         let state = daemon_state(state);
                         if unlocked {
                             log.info("Unlocked: the passphrase was accepted");
+                        } else if state == State::Held {
+                            log.warn("Unlock refused: the target is on hold; nothing was sent");
                         } else {
                             log.error(format!("Unlock did not succeed ({})", state_text(state)));
                         }
@@ -192,6 +194,7 @@ fn daemon_state(o: Observed) -> State {
         Observed::ChecksumFailed => State::ChecksumFailed,
         Observed::UnlockFailed => State::UnlockFailed,
         Observed::Unlocked => State::Unlocked,
+        Observed::Held => State::Held,
     }
 }
 
@@ -205,6 +208,7 @@ fn state_text(state: State) -> &'static str {
         State::ChecksumFailed => "the initrd did not match its baseline",
         State::UnlockFailed => "sending the passphrase failed",
         State::Unlocked => "unlocked",
+        State::Held => "the target is on hold",
     }
 }
 
@@ -249,6 +253,7 @@ fn report(host: &str, outcome: &Outcome, took: Duration) -> Option<Report> {
         Observed::ChecksumFailed | Observed::UnlockFailed => {
             TargetState::Initrd("checksum verification failed".into())
         }
+        Observed::Held => TargetState::Initrd("on hold".into()),
     };
     Some(Report {
         hostname: host.to_string(),
@@ -410,6 +415,7 @@ mod tests {
             Observed::ChecksumFailed,
             Observed::UnlockFailed,
             Observed::Unlocked,
+            Observed::Held,
         ] {
             assert!(!state_text(daemon_state(o)).is_empty());
             assert!(

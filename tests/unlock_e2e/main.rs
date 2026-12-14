@@ -175,6 +175,102 @@ fn not_in_initrd_never_sends_the_passphrase() {
     assert!(fx.events().is_empty());
 }
 
+// ------------------------------------------------------------------ holds
+
+fn holds_dir(fx: &Fixture) -> String {
+    fx.path().join("holds").display().to_string()
+}
+
+/// The target is waiting in its initrd, so only the hold stands between the
+/// passphrase and the wire. The initrd may still be probed, never answered.
+fn assert_held(fx: &Fixture, run: &Run) {
+    assert_eq!(run.code, Some(1), "{}", why(run, fx));
+    assert!(
+        run.stderr.contains("on hold"),
+        "the refusal was not logged:\n{}",
+        why(run, fx)
+    );
+    assert!(fx.attempts().is_empty(), "{}", why(run, fx));
+    assert!(!fx.unlocked() && !fx.restarted());
+    assert_eq!(fx.events(), ["warning"], "{}", why(run, fx));
+    assert_no_leak(fx, run);
+}
+
+#[test]
+fn a_held_target_never_gets_the_passphrase_by_any_method() {
+    for method in ["raw", "luks-mount", "systemd-tool", "systemd"] {
+        let fx = Fixture::new();
+        let dir = holds_dir(&fx);
+        let held = fx.run_args(
+            &[("HOLDS_DIR", &dir)],
+            &["hold", "127.0.0.1", "--reason", "cloned", "--by", "test"],
+        );
+        assert_eq!(held.code, Some(0), "{}", why(&held, &fx));
+        let run = fx.run_once(&[("LUKS_TYPE", method), ("HOLDS_DIR", &dir), ("DEBUG", "1")]);
+        assert_held(&fx, &run);
+        assert!(
+            run.stderr.contains("cloned"),
+            "{method}: {}",
+            why(&run, &fx)
+        );
+        // No method got as far as running anything but the probe.
+        assert_eq!(
+            fx.remote_commands(),
+            ["test -e /etc/initrd-release"],
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn a_hold_under_the_instance_name_blocks_and_force_does_not_bypass_it() {
+    let fx = Fixture::new();
+    let dir = holds_dir(&fx);
+    let env = [("HOLDS_DIR", dir.as_str()), ("TARGET_NAME", "rofl-10")];
+    let held = fx.run_args(&env, &["hold", "rofl-10"]);
+    assert_eq!(held.code, Some(0), "{}", why(&held, &fx));
+    assert_held(&fx, &fx.run_once(&env));
+    let fx2 = Fixture::new();
+    let dir2 = holds_dir(&fx2);
+    let env2 = [
+        ("HOLDS_DIR", dir2.as_str()),
+        ("TARGET_NAME", "rofl-10"),
+        ("FORCE", "1"),
+    ];
+    fx2.run_args(&env2, &["hold", "rofl-10"]);
+    assert_held(&fx2, &fx2.run_once(&env2));
+}
+
+#[test]
+fn a_corrupt_hold_file_fails_closed() {
+    let fx = Fixture::new();
+    let dir = holds_dir(&fx);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(format!("{dir}/127.0.0.1.json"), "{ truncated").unwrap();
+    let run = fx.run_once(&[("HOLDS_DIR", &dir)]);
+    assert_eq!(run.code, Some(1), "{}", why(&run, &fx));
+    assert!(run.stderr.contains("cannot be read"), "{}", why(&run, &fx));
+    assert!(fx.attempts().is_empty() && !fx.unlocked());
+}
+
+#[test]
+fn a_released_target_unlocks_again() {
+    let fx = Fixture::new();
+    let dir = holds_dir(&fx);
+    let env = [("HOLDS_DIR", dir.as_str())];
+    fx.run_args(&env, &["hold", "127.0.0.1"]);
+    assert_held(&fx, &fx.run_once(&env));
+    let listed = fx.run_args(&env, &["holds", "--json"]);
+    assert!(listed.stdout.contains("127.0.0.1"), "{}", why(&listed, &fx));
+    let released = fx.run_args(&env, &["release", "127.0.0.1"]);
+    assert_eq!(released.code, Some(0), "{}", why(&released, &fx));
+    let run = fx.run_once(&env);
+    assert_eq!(run.code, Some(0), "{}", why(&run, &fx));
+    assert!(fx.unlocked());
+    let listed = fx.run_args(&env, &["holds"]);
+    assert!(listed.stdout.contains("no holds"));
+}
+
 #[test]
 fn healthcheck_passing_wins_over_the_initrd() {
     let fx = Fixture::new();

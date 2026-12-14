@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::request::{ErrorCode, ServiceAction};
+use crate::hold::Hold;
 
 /// What a target was seen doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +30,8 @@ pub enum Observed {
     /// Unlock was attempted and did not succeed.
     UnlockFailed,
     Unlocked,
+    /// The target is on hold: nothing was sent.
+    Held,
 }
 
 /// The state of the integrity check of the initrd.
@@ -116,6 +119,19 @@ pub enum Outcome {
     Service {
         action: ServiceAction,
         done: bool,
+    },
+    /// A hold was placed (`already`: there was one, which is kept).
+    Hold {
+        already: bool,
+    },
+    /// A hold was removed (`released` is false when there was none).
+    Release {
+        released: bool,
+    },
+    /// Every hold. Reasons and authors were written by callers that may place
+    /// holds, so they are bounded text without control characters.
+    Holds {
+        holds: Vec<Hold>,
     },
 }
 

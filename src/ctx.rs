@@ -480,6 +480,20 @@ impl Ctx {
         Ok(left.min(cap))
     }
 
+    /// Is this target on hold? Checked under the instance name (when known)
+    /// and under the SSH host name; the first hold found wins. An unreadable
+    /// hold file blocks like a hold.
+    pub fn hold_status(&self) -> crate::hold::Status {
+        let store = crate::hold::HoldStore::new(&self.s.holds_dir);
+        self.s
+            .target_name
+            .iter()
+            .chain(std::iter::once(&self.s.hostname))
+            .map(|name| store.status(name))
+            .find(crate::hold::Status::blocks)
+            .unwrap_or(crate::hold::Status::Free)
+    }
+
     pub fn start_check(&mut self) {
         self.deadline = Instant::now() + Duration::from_secs(self.s.tick_timeout);
         self.pinned = None;

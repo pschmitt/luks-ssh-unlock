@@ -51,7 +51,11 @@ pub struct Peer {
 /// the initrd checksum program to use when a configuration names none.
 ///
 /// Changes the process environment: call it before any other thread exists.
-pub fn run_stdio(policy: Policy, checksum_script: Option<PathBuf>) -> Result<(), Refused> {
+pub fn run_stdio(
+    policy: Policy,
+    checksum_script: Option<PathBuf>,
+    holds_dir: PathBuf,
+) -> Result<(), Refused> {
     harden_process();
     if unsafe { libc::geteuid() } != 0 {
         return Err(Refused("the helper must run as root"));
@@ -69,7 +73,7 @@ pub fn run_stdio(policy: Policy, checksum_script: Option<PathBuf>) -> Result<(),
     let peer = peer_of(stdin.as_raw_fd()).map_err(|_| Refused("standard input is not a socket"))?;
     let bound = bound_path(stdin.as_raw_fd()).map_err(|_| Refused("socket has no path"))?;
     check_socket(&bound, 0, policy)?;
-    let backend = SystemBackend::new(scratch, checksum_script)
+    let backend = SystemBackend::new(scratch, checksum_script, holds_dir)
         .map_err(|_| Refused("the helper's environment is not trusted"))?;
     let stream = UnixStream::from(stdin);
     session(
@@ -234,6 +238,39 @@ impl Backend for Audited {
             },
             target,
             &r,
+        );
+        r
+    }
+
+    fn hold(
+        &mut self,
+        target: &Target,
+        reason: Option<&str>,
+        by: Option<&str>,
+    ) -> Result<Outcome, Failure> {
+        // Who asked is what the caller's own `by` cannot be trusted for.
+        let by = format!(
+            "{} (uid {})",
+            by.filter(|b| !b.is_empty()).unwrap_or("unknown"),
+            self.peer.uid
+        );
+        let r = self.inner.hold(target, reason, Some(&by));
+        self.note("hold", target, &r);
+        r
+    }
+
+    fn release(&mut self, target: &Target) -> Result<Outcome, Failure> {
+        let r = self.inner.release(target);
+        self.note("release", target, &r);
+        r
+    }
+
+    fn holds(&mut self) -> Result<Outcome, Failure> {
+        let r = self.inner.holds();
+        let end = if r.is_ok() { "ok" } else { "failed" };
+        eprintln!(
+            "helper: uid {} pid {} holds: {end}",
+            self.peer.uid, self.peer.pid
         );
         r
     }

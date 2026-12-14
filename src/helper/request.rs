@@ -119,6 +119,19 @@ pub enum Request {
     UnlockForce { name: Target, confirm: ForceAck },
     /// Start or stop the target's own service unit.
     Service { name: Target, action: ServiceAction },
+    /// Put a target on hold: no passphrase is sent to it until released.
+    /// Allowed for every session, because it only ever makes things safer.
+    Hold {
+        name: Target,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        by: Option<String>,
+    },
+    /// Lift a hold. Only for sessions that are allowed to.
+    Release { name: Target },
+    /// List the holds.
+    Holds {},
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
