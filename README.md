@@ -33,6 +33,9 @@ initrd host keys, and optionally a signed checksum of the initrd's contents.
   console pane (`@COMMAND`) takes the keyboard while focused (`Ctrl+]` leaves
   it, `Ctrl+R`/`F5` restarts it). See
   [the dashboard](docs/usage.md#dashboard).
+- **Holds**: `luks-ssh-unlock hold TARGET` stops the passphrase from ever
+  being sent to a target, until `release`. Runtime state that a Nix
+  activation or a reboot does not clear. See [holds](docs/usage.md#holds).
 - **Status reports**: `status` and `status --json` show what a host is doing
   without sending anything.
 - **Notifications**: Apprise, mail (sendmail or msmtp) and an events file.
@@ -77,7 +80,7 @@ Every option also has an environment variable; see
 
 | Topic | |
 | --- | --- |
-| [Usage](docs/usage.md) | Commands, one-shot runs, exit codes and the dashboard |
+| [Usage](docs/usage.md) | Commands, one-shot runs, exit codes, holds and the dashboard |
 | [How it works](docs/how-it-works.md) | The checks before an unlock, unlock methods, what is logged |
 | [Configuration](docs/configuration.md) | Every option and environment variable |
 | [Nix](docs/nix.md) | Flake outputs and the NixOS module |

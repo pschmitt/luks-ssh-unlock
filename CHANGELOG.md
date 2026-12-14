@@ -23,6 +23,18 @@ options and the container interface are compatible.
 
 ### New
 
+- Holds: `luks-ssh-unlock hold TARGET [--reason TEXT] [--by WHO]`, `release
+  TARGET` and `holds [--json]` stop the passphrase from being sent to a target
+  until released. A hold is a small JSON file in `/var/lib/luks-ssh-unlock/holds`
+  (`HOLDS_DIR`), runtime state that Nix activations and reboots do not clear.
+  The watching service, the DHCP one-shot, `run --once` (also `--force`), the
+  dashboard and the privileged helper all refuse to send while a target is
+  held, and fail closed on a hold file they cannot read. The helper gets the
+  verbs `hold` and `holds` (basic and admin socket) and `release` (admin socket
+  only); the dashboard marks held targets and has `h` and `H`. The NixOS
+  module creates the directory (`holdsDir`) and sets `TARGET_NAME` and
+  `HOLDS_DIR` in each instance's environment file.
+
 - SSH connections can use a trusted proxy executable for nonstandard transports.
 
 - `tui`: the host list is back, narrow, on the left of a wide terminal (100

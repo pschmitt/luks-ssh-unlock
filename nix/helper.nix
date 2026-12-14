@@ -29,11 +29,11 @@ let
   policies = {
     basic = {
       group = basicGroup;
-      description = "list, check and unlock";
+      description = "list, check, unlock, place and list holds";
     };
     admin = {
       group = adminGroup;
-      description = "list, check, unlock, forced unlock and service start/stop";
+      description = "list, check, unlock, forced unlock, service start/stop and hold release";
     };
   };
 
@@ -100,7 +100,10 @@ let
       // {
         ExecStart =
           "${package}/bin/luks-ssh-unlock helper serve --policy ${policy} "
-          + "--checksum-script ${package}/bin/initrd-checksum";
+          + "--checksum-script ${package}/bin/initrd-checksum "
+          + "--holds-dir ${lib.escapeShellArg (toString cfg.holdsDir)}";
+        # The one place the helper writes, besides its runtime directory.
+        ReadWritePaths = [ (toString cfg.holdsDir) ];
       }
       // helper.serviceConfig;
   };
@@ -123,7 +126,10 @@ in
       description = ''
         Users added to the `${basicGroup}` group: they may list, check and
         unlock targets through the helper. Only targets that have a checksum
-        baseline and pinned initrd host keys can be unlocked this way.
+        baseline and pinned initrd host keys can be unlocked this way. They may
+        also place and list holds (a hold only ever stops an unlock), which
+        makes this the group for an automated watcher, but they cannot release
+        one.
       '';
     };
     adminUsers = mkOption {
@@ -132,8 +138,8 @@ in
       example = [ "alice" ];
       description = ''
         Users added to the `${adminGroup}` group (and to `${basicGroup}`): they
-        may also force an unlock (skipping the integrity and host-key checks)
-        and start or stop a target's unit. Treat membership like sudo access to
+        may also force an unlock (skipping the integrity and host-key checks),
+        start or stop a target's unit and release holds. Treat membership like sudo access to
         those actions.
       '';
     };

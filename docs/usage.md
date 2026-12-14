@@ -14,6 +14,9 @@ command, and every option has an environment variable (see
 | `run --once` | Make one attempt and exit. |
 | `status` | Show the configuration and what the target is doing, without sending anything. |
 | `status --json` | The same report as JSON. |
+| `hold TARGET [--reason TEXT] [--by WHO]` | Put a target on hold, see [Holds](#holds). |
+| `release TARGET` | Lift a hold. |
+| `holds [--json]` | List the holds. |
 | `tui [FILES...]` | The dashboard, see below. Also what a bare `luks-ssh-unlock` opens. |
 | `completions SHELL` | Shell completions for bash, zsh, fish, elvish or PowerShell. |
 
@@ -31,6 +34,52 @@ commands' results.
 | 1 | Unreachable, SSH login failed, integrity check failed, unlock failed or timed out | Anything else |
 | 2 | Invalid configuration (missing host, unknown method, `--force` without `--once`, unreadable key) | Same |
 | 3 | The passphrase file is not readable | |
+
+## Holds
+
+A hold stops luks-ssh-unlock from sending the passphrase to one target. It is
+for a watcher or an operator that suspects the target (a cloned or migrated VM,
+an unclean reboot): disabling or stopping the service is not enough, because a
+re-activation or a reboot starts it again. A hold is runtime state outside Nix
+and stays until someone releases it.
+
+```sh
+luks-ssh-unlock hold rofl-10 --reason "unexplained migration" --by maoline
+luks-ssh-unlock holds            # target, since, by, reason (tab separated)
+luks-ssh-unlock holds --json     # [{"target","reason","by","since"}]
+luks-ssh-unlock release rofl-10
+```
+
+- `TARGET` is the instance name of the NixOS module (the `<name>` in
+  `luks-ssh-unlock-<name>.service`, also `TARGET_NAME` in its environment file)
+  or the target's SSH host name. A hold under either name applies. Names are
+  letters, digits, `.`, `_` and `-` (at most 64, no leading `.` or `-`);
+  anything else, including path separators, is refused.
+- Holding a target that is already held keeps the first hold (its time and
+  reason). `--reason` is at most 400 bytes and `--by` at most 48, both without
+  control characters; `--by` defaults to the invoking user.
+- Each hold is a JSON file `<target>.json` (`reason`, `by`, `since`) in the
+  holds directory, `/var/lib/luks-ssh-unlock/holds` by default; `HOLDS_DIR` or
+  `--holds-dir` changes it (see [configuration](configuration.md#holds)). It is
+  written atomically, as a file only root can change and everybody can read.
+- Every path that would send the passphrase checks the hold first and refuses:
+  the watching service, the DHCP-triggered one-shot, `run --once` (also with
+  `--force`), the dashboard's `u` and `F`, and a helper-mediated unlock. It is
+  logged as `Not unlocking HOST: it is on hold since ...` and notified once as a
+  warning; `run --once` exits 1. The checks that do not send the passphrase
+  (reachability, healthcheck, the initrd probe) go on.
+- It fails closed: a hold file that cannot be read, is not a regular file or is
+  not valid JSON counts as a hold. `holds` shows it as an unreadable hold;
+  replace it with `hold` or remove it with `release`.
+- `hold`, `release` and `holds` write the directory themselves when they may.
+  Without permission, they use the [privileged helper](#privileged-helper):
+  `hold` and `holds` on the basic socket (group `luks-ssh-unlock`), `release`
+  only on the admin socket (group `luks-ssh-unlock-admin`). The helper uses its
+  own fixed directory (`services.luks-ssh-unlock.holdsDir`) and records the
+  caller's uid in `by`. A hold is safe to place from an unprivileged watcher; lifting
+  one is an admin action.
+- The dashboard marks a held target prominently (icon `⊘`, "ON HOLD since ...",
+  the reason, in the details), and `h` / `H` hold and release.
 
 ## Dashboard
 
@@ -87,6 +136,8 @@ healthcheck, integrity checks, host keys, uptime) in a dialog.
 | `r` / `R` | Check the selected target / every target now |
 | `u` | Unlock the selected target, after confirmation. All checks still apply. |
 | `F` | Force unlock, after confirmation. Skips the integrity and host-key checks. |
+| `h` | Hold the selected target, at once (a hold only ever stops an unlock). See [Holds](#holds). |
+| `H` | Release the hold of the selected target, after confirmation (needs the admin helper group, or write access to the holds directory). |
 | `S` | Stop the selected target's systemd service, or start it when it is not running (needs the helper's admin group when the target is helper-backed; otherwise the unit must be controllable by the user). The dashboard warns about a stopped service. |
 | `PageUp`/`PageDown`, `Home`/`End` | Scroll the activity, oldest/newest |
 | `q`, `Esc` | Quit (`Esc` closes the full-screen activity first) |
@@ -273,8 +324,8 @@ the dashboard itself, as the user.
 ```nix
 services.luks-ssh-unlock.helper = {
   enable = true;
-  users = [ "alice" ];       # list, check and unlock
-  adminUsers = [ "bob" ];    # also forced unlock and service start/stop
+  users = [ "alice" ];       # list, check and unlock; place and list holds
+  adminUsers = [ "bob" ];    # also forced unlock, service start/stop, release holds
   protectConfig = false;     # true: make the env files root-only
 };
 ```
@@ -282,7 +333,9 @@ services.luks-ssh-unlock.helper = {
 systemd starts one root process per connection (`Accept=yes`) on two sockets
 under `/run/luks-ssh-unlock`: `basic.sock` for the `luks-ssh-unlock` group and
 `admin.sock` for `luks-ssh-unlock-admin`. Which socket was used decides what a
-connection may do; nothing in a request can raise it. Log in again after
+connection may do; nothing in a request can raise it. The verbs are `list`,
+`probe`, `unlock` and `holds` and `hold` (basic socket and admin socket),
+`unlock_force`, `service` and `release` (admin socket only). Log in again after
 changing group membership. Each request is audited in the journal (uid, pid,
 verb, target, outcome; never output).
 

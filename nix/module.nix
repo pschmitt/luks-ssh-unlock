@@ -238,7 +238,14 @@ in
     security.pam.services.luks-ssh-unlock-push = mkIf (receivers != { }) {
       startSession = false;
     };
-    systemd.tmpfiles.rules = concatLists (
+    # `d` creates the directory and sets its mode, and never touches what is
+    # in it: holds placed at run time survive activations and reboots. World
+    # readable (the files hold only a reason and a time), writable by root,
+    # which is also who the helper runs as.
+    systemd.tmpfiles.rules = [
+      "d ${toString cfg.holdsDir} 0755 root root - -"
+    ]
+    ++ concatLists (
       mapAttrsToList (
         _: instance:
         let
@@ -290,6 +297,8 @@ in
             in
             ''
               DEBUG=${optionalString debug "1"}
+              TARGET_NAME=${name}
+              HOLDS_DIR=${toString cfg.holdsDir}
               SLEEP_INTERVAL=${toString sleepInterval}
               TICK_TIMEOUT=${toString tickTimeout}
 
@@ -936,6 +945,18 @@ in
           or (throw "services.luks-ssh-unlock.package is not set: import the module through the luks-ssh-unlock flake (nixosModules.default) or add its overlay");
       defaultText = literalExpression "the luks-ssh-unlock flake's package";
       description = "luks-ssh-unlock package to run.";
+    };
+    holdsDir = mkOption {
+      type = types.path;
+      default = "/var/lib/luks-ssh-unlock/holds";
+      description = ''
+        Where per-target holds are kept (`luks-ssh-unlock hold TARGET`). A hold
+        stops the passphrase from being sent to a target until it is released.
+        It is runtime state: the directory is created with the right ownership,
+        but its contents are never written, managed or cleared by Nix, an
+        activation or a reboot. Every instance's service and the helper read
+        this directory, and the helper writes it for users of its groups.
+      '';
     };
     tui = {
       extraCommands = mkOption {

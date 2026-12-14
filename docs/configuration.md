@@ -75,6 +75,13 @@ The jumphost's host key is checked against both known_hosts sets.
 | `HEALTHCHECK_REMOTE_USERNAME` | `--healthcheck-user` | the SSH user | User to run it as. |
 | `SSH_HEALTHCHECK_KNOWN_HOSTS_TYPE` | `--healthcheck-known-hosts-type` | `default` | Host keys for the healthcheck: `default` or `initrd`. |
 
+## Holds
+
+| Variable | Flag | Default | Description |
+| --- | --- | --- | --- |
+| `HOLDS_DIR` | `--holds-dir` | `/var/lib/luks-ssh-unlock/holds` | Directory of the per-target [holds](usage.md#holds). The privileged helper ignores it and uses its own (`helper serve --holds-dir`, set by the NixOS module). |
+| `TARGET_NAME` | `--target-name` | | Instance name the target can be held under, besides its SSH host name. The NixOS module sets it. |
+
 ## Notifications
 
 | Variable | Flag | Default | Description |

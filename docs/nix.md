@@ -56,6 +56,12 @@ bumps reuse them from the cache.
   | `luks-ssh-unlock-<name> logs` | Follow the service's journal |
   | `luks-ssh-unlock-<name> start`, `stop` | Control the service |
 
+- `holdsDir` (default `/var/lib/luks-ssh-unlock/holds`) is where
+  [holds](usage.md#holds) live. The module only creates the directory (a
+  `systemd.tmpfiles` `d` rule, root-owned, mode 0755, which never touches its
+  contents) and gives the helper write access to it; holds are runtime state
+  that no activation or reboot clears. Each instance's environment file also
+  sets `TARGET_NAME` and `HOLDS_DIR`.
 - `dhcpListener.enable` watches DHCP on an interface and starts a one-shot
   unlock as soon as the target's initrd gets a lease and answers on SSH. The
   unit gets `CAP_NET_RAW`.
