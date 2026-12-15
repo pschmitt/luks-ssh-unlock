@@ -141,9 +141,9 @@ enum HelperCmd {
         /// The initrd checksum program for configurations that name none
         #[arg(long, value_name = "PATH")]
         checksum_script: Option<PathBuf>,
-        /// Where holds are kept
-        #[arg(long, value_name = "DIR", default_value = hold::DEFAULT_DIR)]
-        holds_dir: PathBuf,
+        // Where holds are kept is the global --holds-dir (never HOLDS_DIR
+        // from the environment). A second `holds_dir` here, of another
+        // type, made clap panic on every helper connection.
     },
 }
 
@@ -385,8 +385,12 @@ fn real_main() -> Result<bool> {
         Cmd::Helper(HelperCmd::Serve {
             policy,
             checksum_script,
-            holds_dir,
         }) => {
+            let holds_dir = cli
+                .opts
+                .holds_dir
+                .as_deref()
+                .map_or_else(|| PathBuf::from(hold::DEFAULT_DIR), PathBuf::from);
             let policy = match policy {
                 HelperPolicy::Basic => helper::Policy::default(),
                 HelperPolicy::Admin => helper::Policy {
@@ -444,6 +448,29 @@ mod tests {
     #[test]
     fn cli_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    /// The command line the helper units run (nix/helper.nix).
+    #[test]
+    fn helper_serve_invocation_parses() {
+        let cli = Cli::try_parse_from([
+            "luks-ssh-unlock",
+            "helper",
+            "serve",
+            "--policy",
+            "basic",
+            "--holds-dir",
+            "/var/lib/luks-ssh-unlock/holds",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Cmd::Helper(HelperCmd::Serve { .. }))
+        ));
+        assert_eq!(
+            cli.opts.holds_dir.as_deref(),
+            Some("/var/lib/luks-ssh-unlock/holds")
+        );
     }
 
     #[test]
