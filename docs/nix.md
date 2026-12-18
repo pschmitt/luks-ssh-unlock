@@ -121,6 +121,15 @@ bumps reuse them from the cache.
   A receiver that is busy fetching a baseline refuses the push immediately.
   Update the controller first: current versions serialize polling and pushes
   so a fetch already in progress cannot overwrite a newer pushed baseline.
+  For a generation prepared with `nixos-rebuild boot`, run
+  `/nix/var/nix/profiles/system/luks-ssh-unlock-initrd-baseline --prepare-only`
+  to prepare a signed baseline without pushing it. After controllers have had
+  time to pull, run the same command with `--check-collected` to verify that
+  at least one configured controller holds the expected checksum and signature.
+  It exits nonzero if no controller confirms collection. Set the receiver
+  option `allowPush = false` to reject submissions and allow only status checks.
+  Normal activation remains best-effort; `push.onActivation = false` disables
+  its optional push.
 - `initrdCheck.requireSignature` refuses unsigned baselines; enable it once
   every target has a signed one, and set `initrdCheck.dir` so baselines are
   fetched.

@@ -2,9 +2,12 @@
 """Receive one client's bounded checksum archive through a forced SSH command."""
 
 import fcntl
+import hashlib
 import io
 import os
 from pathlib import Path
+import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -14,9 +17,35 @@ MAX_ARCHIVE = 16 * 1024 * 1024
 FILES = ("checksum", "checksum.sig", "meta.json")
 
 
+def file_hash(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_ARCHIVE:
+            raise ValueError("invalid baseline file")
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
 def main():
     destination = Path(sys.argv[1])
     instance = sys.argv[2]
+    allow_push = sys.argv[3] == "push"
+    command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    if command.startswith("check "):
+        parts = command.split()
+        if len(parts) != 3 or any(not re.fullmatch(r"[0-9a-f]{64}", part) for part in parts[1:]):
+            raise ValueError("invalid baseline check")
+        lock = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            actual = [file_hash(destination / name) for name in FILES[:2]]
+            if actual != parts[1:]:
+                raise ValueError("baseline has not been collected")
+        finally:
+            os.close(lock)
+        return
+    if not allow_push:
+        raise ValueError("baseline submission is disabled")
     archive = sys.stdin.buffer.read(MAX_ARCHIVE + 1)
     if len(archive) > MAX_ARCHIVE:
         raise ValueError("checksum archive exceeds the size limit")

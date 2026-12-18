@@ -58,6 +58,12 @@
           # The package build runs the unit tests.
           checks = {
             inherit luks-ssh-unlock;
+            checksum-receiver =
+              pkgs.runCommand "checksum-receiver-test" { nativeBuildInputs = [ pkgs.python3 ]; }
+                ''
+                  CHECKSUM_RECEIVER=${./nix/checksum-receiver.py} python ${./tests/checksum_receiver_test.py}
+                  touch "$out"
+                '';
             # Evaluates a NixOS system with one instance and checks the
             # rendered units point at this flake's package.
             nixos-module =

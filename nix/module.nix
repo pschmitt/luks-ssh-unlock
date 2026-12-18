@@ -33,9 +33,227 @@ let
         escapeShellArgs [
           "${toString instance.initrdCheck.dir}/${instance.hostname}/initrd-checksum"
           name
+          (if instance.initrdCheck.pushReceiver.allowPush then "push" else "status-only")
         ]
       }
     '';
+  initrdBaseline = pkgs.writeShellScript "luks-ssh-unlock-initrd-checksum" ''
+    set -euo pipefail
+    MODE="''${1:-}"
+    if [[ -n "$MODE" && "$MODE" != --prepare-only && "$MODE" != --check-collected ]]
+    then
+      echo "Usage: $0 [--prepare-only|--check-collected]" >&2
+      exit 2
+    fi
+    # Nothing from the activation's PATH: it differs between a switch,
+    # a boot and a nixos-enter.
+    export PATH=${
+      makeBinPath [
+        pkgs.coreutils
+        pkgs.diffutils
+        pkgs.gnused
+        pkgs.jq
+        pkgs.openssh
+        pkgs.gnutar
+        pkgs.util-linux
+      ]
+    }
+
+    CHECKSUM_DIR="${cfg.activationScript.dir}"
+    CHECKSUM_FILE="''${CHECKSUM_DIR}/checksum"
+    SIG_FILE="''${CHECKSUM_FILE}.sig"
+    META_FILE="''${CHECKSUM_DIR}/meta.json"
+    SSH_HOST_KEY="/etc/ssh/ssh_host_ed25519_key"
+
+    # initrd-checksum keeps its output in a mktemp file. Inside nixos-enter
+    # TMPDIR may be unset or name a directory that does not exist, and
+    # /tmp may not exist yet either.
+    if [ -z "''${TMPDIR:-}" ] || [ ! -d "$TMPDIR" ]
+    then
+      export TMPDIR=/tmp
+    fi
+    mkdir -p "$TMPDIR" "$CHECKSUM_DIR"
+
+    # Activation and a pre-reboot publisher must not interleave their files.
+    mkdir -p /run/lock
+    exec 9>/run/lock/luks-ssh-unlock-initrd-baseline.lock
+    flock -x 9
+
+    if [[ "$MODE" == --check-collected ]]
+    then
+      ${optionalString (!cfg.activationScript.push.enable) ''
+        echo "luks-ssh-unlock: no controllers configured" >&2
+        exit 1
+      ''}
+      EXPECTED=$(mktemp "$TMPDIR/luks-initrd-expected.XXXXXX")
+      trap 'rm -f "$EXPECTED"' EXIT
+      ${package}/bin/initrd-checksum check \
+        --format ${toString cfg.activationScript.format} \
+        --initrd="${config.system.build.initialRamdisk}/${config.system.boot.loader.initrdFile}" \
+        > "$EXPECTED"
+      if [[ ! -s "$EXPECTED" || ! -s "$CHECKSUM_FILE" || ! -s "$SIG_FILE" ]] || ! cmp -s "$EXPECTED" "$CHECKSUM_FILE"
+      then
+        echo "luks-ssh-unlock: local baseline does not match the pending initrd" >&2
+        exit 1
+      fi
+      CHECKSUM_HASH=$(sha256sum "$CHECKSUM_FILE" | cut -d' ' -f1)
+      SIGNATURE_HASH=$(sha256sum "$SIG_FILE" | cut -d' ' -f1)
+      ${optionalString cfg.activationScript.push.enable ''
+        COLLECTED=0
+        for PUSH_HOST in ${
+          escapeShellArgs (
+            if cfg.activationScript.push.controllers != [ ] then
+              cfg.activationScript.push.controllers
+            else
+              [ cfg.activationScript.push.host ]
+          )
+        }
+        do
+          if ! timeout -k 5s ${toString cfg.activationScript.push.timeout}s ssh \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes -o ControlPath=none \
+            -o UserKnownHostsFile=${escapeShellArg (toString cfg.activationScript.push.knownHostsFile)} \
+            -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes \
+            -i ${escapeShellArg (toString cfg.activationScript.push.identityFile)} \
+            -p ${toString cfg.activationScript.push.port} \
+            -l ${escapeShellArg cfg.activationScript.push.user} \
+            "$PUSH_HOST" "check $CHECKSUM_HASH $SIGNATURE_HASH" </dev/null
+          then
+            echo "luks-ssh-unlock: controller has not collected the pending baseline: $PUSH_HOST" >&2
+          else
+            echo "luks-ssh-unlock: controller has collected the pending baseline: $PUSH_HOST"
+            COLLECTED=1
+          fi
+        done
+        if [[ "$COLLECTED" != 1 ]]
+        then
+          echo "luks-ssh-unlock: no controller confirmed the pending baseline" >&2
+          exit 1
+        fi
+      ''}
+      exit 0
+    fi
+
+    # Build the new baseline next to the old one (same file system, so
+    # mv is an atomic rename) and keep the old one intact until the new
+    # one is complete: a failure leaves the previous baseline as it was.
+    TMP_DIR=$(mktemp -d "''${CHECKSUM_DIR}/.tmp.XXXXXX")
+    trap 'rm -rf "$TMP_DIR"' EXIT
+
+    ${package}/bin/initrd-checksum check \
+      --format ${toString cfg.activationScript.format} \
+      --initrd="${config.system.build.initialRamdisk}/${config.system.boot.loader.initrdFile}" \
+      > "''${TMP_DIR}/checksum"
+    if [ ! -s "''${TMP_DIR}/checksum" ]
+    then
+      echo "luks-ssh-unlock: initrd-checksum produced no output" >&2
+      exit 1
+    fi
+
+    # Sign the checksum baseline with this host's regular SSH host key, so
+    # the operator (whose known_hosts already pins that key) can detect a
+    # baseline that was tampered with after being fetched off-host.
+    SIGNED=0
+    if [ -r "$SSH_HOST_KEY" ]
+    then
+      ssh-keygen -q -Y sign \
+        -f "$SSH_HOST_KEY" \
+        -n initrd-checksum \
+        "''${TMP_DIR}/checksum"
+      SIGNED=1
+    else
+      echo "luks-ssh-unlock: warning: $SSH_HOST_KEY not readable, skipping initrd checksum signature" >&2
+    fi
+    if [[ "$MODE" == --prepare-only && "$SIGNED" != 1 ]]
+    then
+      echo "luks-ssh-unlock: refusing to prepare an unsigned baseline" >&2
+      exit 1
+    fi
+
+    # The generation is null when the system profile does not exist yet
+    # (nixos-install) or does not have the usual system-N-link form.
+    GENERATION=null
+    if PROFILE_LINK=$(readlink /nix/var/nix/profiles/system 2>/dev/null)
+    then
+      GENERATION=$(basename "$PROFILE_LINK" | sed -n 's/^system-\([0-9]\+\)-link$/\1/p')
+      GENERATION=''${GENERATION:-null}
+    fi
+    DATE_STR=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    CHECKSUM=$(sha256sum "''${TMP_DIR}/checksum" | cut -d' ' -f1)
+
+    jq -n \
+      --argjson generation "$GENERATION" \
+      --arg date "$DATE_STR" \
+      --arg checksum "$CHECKSUM" \
+      '{generation: $generation, date: $date, checksum: $checksum}' \
+      > "''${TMP_DIR}/meta.json"
+
+    # Swap the files in. The old signature goes first, so no reader ever
+    # sees an old signature next to a new checksum that it does not cover
+    # (a missing or mismatched signature fails closed either way).
+    rm -f "$SIG_FILE"
+    mv -f "''${TMP_DIR}/checksum" "$CHECKSUM_FILE"
+    if [ "$SIGNED" = 1 ]
+    then
+      mv -f "''${TMP_DIR}/checksum.sig" "$SIG_FILE"
+    fi
+    mv -f "''${TMP_DIR}/meta.json" "$META_FILE"
+    ${optionalString cfg.activationScript.push.enable ''
+      # Never publish an unsigned baseline or hold up activation when
+      # the controller is unreachable. The controller stages the files
+      # before replacing its existing baseline.
+      if [[ "$MODE" == --prepare-only ]] || [[ "$MODE" != --prepare-only && "${
+        if cfg.activationScript.push.onActivation then "1" else "0"
+      }" == 0 ]]
+      then
+        :
+      elif [ "$SIGNED" = 1 ]
+      then
+        for PUSH_HOST in ${
+          escapeShellArgs (
+            if cfg.activationScript.push.controllers != [ ] then
+              cfg.activationScript.push.controllers
+            else
+              [ cfg.activationScript.push.host ]
+          )
+        }
+        do
+        if ! tar -C "$CHECKSUM_DIR" -cf - checksum checksum.sig meta.json | \
+          timeout -k 5s ${toString cfg.activationScript.push.timeout}s ssh \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes -o ControlPath=none \
+            -o UserKnownHostsFile=${escapeShellArg (toString cfg.activationScript.push.knownHostsFile)} \
+            -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes \
+            -i ${escapeShellArg (toString cfg.activationScript.push.identityFile)} \
+            -p ${toString cfg.activationScript.push.port} \
+            -l ${escapeShellArg cfg.activationScript.push.user} \
+            "$PUSH_HOST" \
+            ${escapeShellArg ''
+              set -eu
+              dest=${escapeShellArg cfg.activationScript.push.destination}
+              mkdir -p "$dest"
+              # Serialize with the controller's polling fetch, which
+              # locks the per-host parent directory before copying.
+              exec 9<"$dest/.."
+              flock -x 9
+              tmp=$(mktemp -d "$dest/.push.XXXXXX")
+              trap 'rm -rf "$tmp"' EXIT
+              tar -xf - -C "$tmp"
+              test -s "$tmp/checksum" && test -s "$tmp/checksum.sig" && test -s "$tmp/meta.json"
+              rm -f "$dest/checksum.sig"
+              mv -f "$tmp/checksum" "$dest/checksum"
+              mv -f "$tmp/checksum.sig" "$dest/checksum.sig"
+              mv -f "$tmp/meta.json" "$dest/meta.json"
+              logger -t ${escapeShellArg "luks-ssh-unlock-push-${cfg.activationScript.push.instance}"} "Received signed initrd baseline" || :
+            ''}
+        then
+          echo "luks-ssh-unlock: warning: could not push the initrd checksum baseline to $PUSH_HOST" >&2
+        fi
+        done
+      else
+        echo "luks-ssh-unlock: warning: not pushing an unsigned initrd checksum baseline" >&2
+      fi
+    ''}
+
+  '';
   # Settings of one graphical source that the others' files must not carry
   # (the file rejects settings it does not know).
   openstackOnly = [
@@ -752,6 +970,10 @@ in
           }
         ) (filterAttrs (_: instance: instance.dhcpListener.enable) cfg.instances);
 
+    system.systemBuilderCommands = mkIf cfg.activationScript.enable ''
+      ln -s ${initrdBaseline} "$out/luks-ssh-unlock-initrd-baseline"
+    '';
+
     system.activationScripts = {
       # Remove ACLs for the former default accounts before NixOS removes
       # those users; otherwise a subsequently reused UID could inherit them.
@@ -792,145 +1014,7 @@ in
           # Activation snippets share one shell, and a failure here would abort
           # every snippet after it (the setuid wrappers, for one). The body is
           # its own script, so `set -e` applies to it alone; warn on failure.
-          ${pkgs.writeShellScript "luks-ssh-unlock-initrd-checksum" ''
-            set -euo pipefail
-            # Nothing from the activation's PATH: it differs between a switch,
-            # a boot and a nixos-enter.
-            export PATH=${
-              makeBinPath [
-                pkgs.coreutils
-                pkgs.gnused
-                pkgs.jq
-                pkgs.openssh
-                pkgs.gnutar
-              ]
-            }
-
-            CHECKSUM_DIR="${cfg.activationScript.dir}"
-            CHECKSUM_FILE="''${CHECKSUM_DIR}/checksum"
-            SIG_FILE="''${CHECKSUM_FILE}.sig"
-            META_FILE="''${CHECKSUM_DIR}/meta.json"
-            SSH_HOST_KEY="/etc/ssh/ssh_host_ed25519_key"
-
-            # initrd-checksum keeps its output in a mktemp file. Inside nixos-enter
-            # TMPDIR may be unset or name a directory that does not exist, and
-            # /tmp may not exist yet either.
-            if [ -z "''${TMPDIR:-}" ] || [ ! -d "$TMPDIR" ]
-            then
-              export TMPDIR=/tmp
-            fi
-            mkdir -p "$TMPDIR" "$CHECKSUM_DIR"
-
-            # Build the new baseline next to the old one (same file system, so
-            # mv is an atomic rename) and keep the old one intact until the new
-            # one is complete: a failure leaves the previous baseline as it was.
-            TMP_DIR=$(mktemp -d "''${CHECKSUM_DIR}/.tmp.XXXXXX")
-            trap 'rm -rf "$TMP_DIR"' EXIT
-
-            ${package}/bin/initrd-checksum check \
-              --format ${toString cfg.activationScript.format} \
-              --initrd="${config.system.build.initialRamdisk}/${config.system.boot.loader.initrdFile}" \
-              > "''${TMP_DIR}/checksum"
-            if [ ! -s "''${TMP_DIR}/checksum" ]
-            then
-              echo "luks-ssh-unlock: initrd-checksum produced no output" >&2
-              exit 1
-            fi
-
-            # Sign the checksum baseline with this host's regular SSH host key, so
-            # the operator (whose known_hosts already pins that key) can detect a
-            # baseline that was tampered with after being fetched off-host.
-            SIGNED=0
-            if [ -r "$SSH_HOST_KEY" ]
-            then
-              ssh-keygen -q -Y sign \
-                -f "$SSH_HOST_KEY" \
-                -n initrd-checksum \
-                "''${TMP_DIR}/checksum"
-              SIGNED=1
-            else
-              echo "luks-ssh-unlock: warning: $SSH_HOST_KEY not readable, skipping initrd checksum signature" >&2
-            fi
-
-            # The generation is null when the system profile does not exist yet
-            # (nixos-install) or does not have the usual system-N-link form.
-            GENERATION=null
-            if PROFILE_LINK=$(readlink /nix/var/nix/profiles/system 2>/dev/null)
-            then
-              GENERATION=$(basename "$PROFILE_LINK" | sed -n 's/^system-\([0-9]\+\)-link$/\1/p')
-              GENERATION=''${GENERATION:-null}
-            fi
-            DATE_STR=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-            CHECKSUM=$(sha256sum "''${TMP_DIR}/checksum" | cut -d' ' -f1)
-
-            jq -n \
-              --argjson generation "$GENERATION" \
-              --arg date "$DATE_STR" \
-              --arg checksum "$CHECKSUM" \
-              '{generation: $generation, date: $date, checksum: $checksum}' \
-              > "''${TMP_DIR}/meta.json"
-
-            # Swap the files in. The old signature goes first, so no reader ever
-            # sees an old signature next to a new checksum that it does not cover
-            # (a missing or mismatched signature fails closed either way).
-            rm -f "$SIG_FILE"
-            mv -f "''${TMP_DIR}/checksum" "$CHECKSUM_FILE"
-            if [ "$SIGNED" = 1 ]
-            then
-              mv -f "''${TMP_DIR}/checksum.sig" "$SIG_FILE"
-            fi
-            mv -f "''${TMP_DIR}/meta.json" "$META_FILE"
-            ${optionalString cfg.activationScript.push.enable ''
-              # Never publish an unsigned baseline or hold up activation when
-              # the controller is unreachable. The controller stages the files
-              # before replacing its existing baseline.
-              if [ "$SIGNED" = 1 ]
-              then
-                for PUSH_HOST in ${
-                  escapeShellArgs (
-                    if cfg.activationScript.push.controllers != [ ] then
-                      cfg.activationScript.push.controllers
-                    else
-                      [ cfg.activationScript.push.host ]
-                  )
-                }
-                do
-                if ! tar -C "$CHECKSUM_DIR" -cf - checksum checksum.sig meta.json | \
-                  timeout -k 5s ${toString cfg.activationScript.push.timeout}s ssh \
-                    -o BatchMode=yes -o StrictHostKeyChecking=yes -o ControlPath=none \
-                    -o UserKnownHostsFile=${escapeShellArg (toString cfg.activationScript.push.knownHostsFile)} \
-                    -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes \
-                    -i ${escapeShellArg (toString cfg.activationScript.push.identityFile)} \
-                    -p ${toString cfg.activationScript.push.port} \
-                    -l ${escapeShellArg cfg.activationScript.push.user} \
-                    "$PUSH_HOST" \
-                    ${escapeShellArg ''
-                      set -eu
-                      dest=${escapeShellArg cfg.activationScript.push.destination}
-                      mkdir -p "$dest"
-                      # Serialize with the controller's polling fetch, which
-                      # locks the per-host parent directory before copying.
-                      exec 9<"$dest/.."
-                      flock -x 9
-                      tmp=$(mktemp -d "$dest/.push.XXXXXX")
-                      trap 'rm -rf "$tmp"' EXIT
-                      tar -xf - -C "$tmp"
-                      test -s "$tmp/checksum" && test -s "$tmp/checksum.sig" && test -s "$tmp/meta.json"
-                      rm -f "$dest/checksum.sig"
-                      mv -f "$tmp/checksum" "$dest/checksum"
-                      mv -f "$tmp/checksum.sig" "$dest/checksum.sig"
-                      mv -f "$tmp/meta.json" "$dest/meta.json"
-                      logger -t ${escapeShellArg "luks-ssh-unlock-push-${cfg.activationScript.push.instance}"} "Received signed initrd baseline" || :
-                    ''}
-                then
-                  echo "luks-ssh-unlock: warning: could not push the initrd checksum baseline to $PUSH_HOST" >&2
-                fi
-                done
-              else
-                echo "luks-ssh-unlock: warning: not pushing an unsigned initrd checksum baseline" >&2
-              fi
-            ''}
-          ''} || echo "luks-ssh-unlock: warning: could not compute the initrd checksum baseline" >&2
+          ${initrdBaseline} || echo "luks-ssh-unlock: warning: could not compute the initrd checksum baseline" >&2
         '';
       };
     };
@@ -998,6 +1082,11 @@ in
       enable = mkEnableOption "Generate initrd checksum and metadata during activation";
       push = {
         enable = mkEnableOption "best-effort SSH push of the signed initrd baseline to a controller";
+        onActivation = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Push during activation; disable when controllers pull baselines instead.";
+        };
         host = mkOption {
           type = types.str;
           default = "";
@@ -1148,6 +1237,11 @@ in
                   enable = mkEnableOption "Enable initrd integrity validation and snapshot collection.";
                   pushReceiver = {
                     enable = mkEnableOption "a restricted SSH account for this target's checksum pushes";
+                    allowPush = mkOption {
+                      type = types.bool;
+                      default = true;
+                      description = "Allow this account to submit baselines; status checks remain available when disabled.";
+                    };
                     user = mkOption {
                       type = types.nullOr types.str;
                       default = null;

@@ -20,6 +20,7 @@ pkgs.testers.runNixOSTest {
       { lib, ... }:
       {
         imports = [ nixosModule ];
+        virtualisation.cores = 2;
         services.luks-ssh-unlock = {
           # Without instances: only the activation snippet.
           enable = true;
@@ -38,12 +39,20 @@ pkgs.testers.runNixOSTest {
             timeout = 20;
           };
         };
-        environment.etc.push-key = {
-          source = "${keys}/id_ed25519";
-          mode = "0600";
+        environment.etc = {
+          "ssh/ssh_host_ed25519_key" = {
+            source = "${keys}/ssh_host_ed25519_key";
+            mode = "0600";
+          };
+          "ssh/ssh_host_ed25519_key.pub".source = "${keys}/ssh_host_ed25519_key.pub";
+          push-key = {
+            source = "${keys}/id_ed25519";
+            mode = "0600";
+          };
+          controller-known-hosts.text = "controller ${lib.readFile "${keys}/ssh_host_ed25519_key.pub"}";
         };
-        environment.etc.controller-known-hosts.text = "controller ${lib.readFile "${keys}/ssh_host_ed25519_key.pub"}";
         services.openssh.enable = true;
+        users.users.root.openssh.authorizedKeys.keys = [ (lib.readFile "${keys}/id_ed25519.pub") ];
         testing.initrdBackdoor = true;
         boot.initrd.network = {
           enable = true;
@@ -59,12 +68,21 @@ pkgs.testers.runNixOSTest {
 
     controller = { lib, ... }: {
       imports = [ nixosModule ];
+      virtualisation.cores = 2;
       services.luks-ssh-unlock = {
         enable = true;
         inherit package;
         instances.target = {
           hostname = "target";
+          key = "/etc/sshKey";
+          passphraseFile = "/etc/luks-test-passphrase";
+          sshKnownHosts = "target ${lib.readFile "${keys}/ssh_host_ed25519_key.pub"}";
+          healthcheck = {
+            enable = true;
+            command = "${pkgs.coreutils}/bin/true";
+          };
           initrdCheck = {
+            enable = true;
             dir = "/tmp/private/baselines";
             pushReceiver = {
               enable = true;
@@ -82,6 +100,7 @@ pkgs.testers.runNixOSTest {
       environment = {
         systemPackages = [ package ];
         etc = {
+          "luks-test-passphrase".text = "test passphrase";
           "ssh/test_host_key" = {
             source = "${keys}/ssh_host_ed25519_key";
             mode = "0600";
@@ -186,6 +205,16 @@ pkgs.testers.runNixOSTest {
           controller.succeed("test -s /tmp/private/baselines/target/initrd-checksum/checksum.sig")
           controller.succeed("journalctl --no-pager _SYSTEMD_UNIT=luks-ssh-unlock-target.service + SYSLOG_IDENTIFIER=luks-ssh-unlock-push-target | grep 'Received signed initrd baseline'")
 
+      with subtest("the controller pulls the pending signed baseline"):
+          controller.succeed("rm /tmp/private/baselines/target/initrd-checksum/checksum /tmp/private/baselines/target/initrd-checksum/checksum.sig")
+          target.succeed("/run/current-system/luks-ssh-unlock-initrd-baseline --prepare-only")
+          target.fail("/run/current-system/luks-ssh-unlock-initrd-baseline --check-collected")
+          controller.succeed("systemctl start --no-block luks-ssh-unlock-target.service")
+          retry(lambda _: controller.execute("test -s /tmp/private/baselines/target/initrd-checksum/checksum.sig")[0] == 0)
+          target.succeed("/run/current-system/luks-ssh-unlock-initrd-baseline --check-collected")
+          controller.succeed("systemctl stop luks-ssh-unlock-target.service")
+          controller.succeed("cmp /tmp/private/baselines/target/initrd-checksum/checksum /tmp/v2")
+
       with subtest("the receiver rejects shell commands and symlink archives"):
           target.fail("ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/controller-known-hosts -i /etc/push-key luks-ssh-unlock-push-target@controller 'touch /tmp/escaped' </dev/null")
           controller.fail("test -e /tmp/escaped")
@@ -210,5 +239,6 @@ pkgs.testers.runNixOSTest {
       with subtest("an unreachable controller does not fail activation"):
           controller.succeed("systemctl stop sshd.service")
           target.succeed("timeout 120 /run/current-system/activate")
+          target.fail("timeout 120 /run/current-system/luks-ssh-unlock-initrd-baseline --check-collected")
     '';
 }

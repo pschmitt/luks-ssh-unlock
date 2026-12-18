@@ -23,6 +23,12 @@ options and the container interface are compatible.
 
 ### New
 
+- The NixOS module exposes a generation-specific initrd baseline command. Its
+  `--prepare-only` and `--check-collected` modes let controllers pull a signed
+  baseline and let reboot workflows verify collection before proceeding.
+- Restricted receiver accounts can be configured to reject baseline submissions
+  while answering baseline status checks.
+
 - Holds: `luks-ssh-unlock hold TARGET [--reason TEXT] [--by WHO]`, `release
   TARGET` and `holds [--json]` stop the passphrase from being sent to a target
   until released. A hold is a small JSON file in `/var/lib/luks-ssh-unlock/holds`
