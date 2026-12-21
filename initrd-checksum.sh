@@ -45,7 +45,7 @@ Options (checksum):
 Options (pcrs):
   --pcr INDEX             PCR index to read (0-23, repeatable).
       --bank BANK         Algorithm bank: sha1, sha256, sha384 or sha512 (default: sha256).
-      --pcr-dir DIR       sysfs directory of the PCRs (default: /sys/kernel/security/tpm0).
+      --pcr-dir DIR       sysfs directory of the TPM (default: /sys/class/tpm/tpm0).
   -H, --host HOST, -l, --ssh-user USER, -i, --identity FILE,
       --known-hosts-file FILE, --insecure-ssh, -o, --ssh-option OPT and
       --debug as above; --quiet suppresses routine info logs only.
@@ -256,16 +256,17 @@ sh_quote() {
 
 # The measurer's arguments for a checksum, in MEASURE_ARGS: auto-detect
 # (the live root inside an initrd, else the image), or always the image.
+# MEASURE_MODE names the mode for the logs.
 measure_args() {
   local format=$1 initrd_mode=$2 initrd_path=$3
 
-  MEASURE_ARGS=(--format "$format")
   if [[ -n "$initrd_mode" ]]
   then
-    MEASURE_ARGS+=(image)
+    MEASURE_MODE=image
   else
-    MEASURE_ARGS+=(auto)
+    MEASURE_MODE=auto
   fi
+  MEASURE_ARGS=(--format "$format" "$MEASURE_MODE")
   if [[ -n "$initrd_path" ]]
   then
     MEASURE_ARGS+=("$initrd_path")
@@ -277,6 +278,7 @@ pcr_args() {
   local bank=$1 dir=$2
   shift 2
 
+  MEASURE_MODE=pcrs
   MEASURE_ARGS=(pcrs --bank "$bank")
   if [[ -n "$dir" ]]
   then
@@ -290,7 +292,7 @@ measure_local() {
 
   bin=$(measure_bin "$(uname -m)") || return 1
   measure_args "$format" "$initrd_mode" "$initrd_path"
-  log_info "local mode=${MEASURE_ARGS[2]} format=$format measurer=$bin"
+  log_info "local mode=$MEASURE_MODE format=$format measurer=$bin"
   "$bin" "${MEASURE_ARGS[@]}"
 }
 
@@ -323,7 +325,7 @@ measure_remote_args() {
   remote_cmd+=" && chmod 700 \"\$d/initrd-measure\""
   remote_cmd+=" && \"\$d/initrd-measure\"${args}"
 
-  log_info "remote host=$host user=$ssh_user mode=${MEASURE_ARGS[0]} measurer=$bin"
+  log_info "remote host=$host user=$ssh_user mode=$MEASURE_MODE measurer=$bin"
   ssh "${SSH_OPTS[@]}" -l "$ssh_user" "$host" -- "$remote_cmd" < "$bin"
 }
 

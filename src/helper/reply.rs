@@ -59,6 +59,10 @@ pub struct Checks {
     pub host_keys_pinned: bool,
     /// A valid signature over the baseline is mandatory.
     pub signature_required: bool,
+    /// The TPM PCR gate is configured (and was enforced, for an unlock).
+    /// Left out when off, so the shape stays the same without the gate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tpm_pcrs: bool,
 }
 
 /// How a target is set up and what a probe found out about it, for the
@@ -202,6 +206,7 @@ mod tests {
             integrity: Integrity::Verified,
             host_keys_pinned: true,
             signature_required: false,
+            tpm_pcrs: false,
         };
         let probe = Outcome::Probe {
             state: Observed::ChecksumFailed,
@@ -227,6 +232,22 @@ mod tests {
             action: ServiceAction::Stop,
             done: true,
         };
+        let gated = Checks {
+            tpm_pcrs: true,
+            ..checks
+        };
+        assert_eq!(
+            serde_json::to_value(gated).unwrap()["tpm_pcrs"],
+            json!(true)
+        );
+        let back: Checks = serde_json::from_value(json!({
+            "baseline": true,
+            "integrity": "verified",
+            "host_keys_pinned": true,
+            "signature_required": false,
+        }))
+        .unwrap();
+        assert_eq!(back, checks);
         assert_eq!(
             serde_json::to_value(service).unwrap(),
             json!({"kind": "service", "action": "stop", "done": true})

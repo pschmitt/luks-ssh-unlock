@@ -221,41 +221,56 @@ impl Ctx {
                     } else {
                         ChecksumResult::Skipped
                     };
-                    // The PCR gate runs only on a verifying probe: it uploads
-                    // the measurer, like the checksum check does.
-                    let tpm = if verify {
-                        self.check_tpm_pcrs()?
-                    } else {
-                        TpmResult::Skipped
+                    // The PCR gate runs only on a verifying probe (it uploads
+                    // the measurer, like the checksum check does), and only
+                    // where the unlock would get to it: after a checksum
+                    // that passed or is not configured.
+                    let tpm = match result {
+                        ChecksumResult::Passed | ChecksumResult::NotConfigured if verify => {
+                            self.check_tpm_pcrs()?
+                        }
+                        _ if self.s.initrd.tpm_pcr_file.is_some() => TpmResult::Skipped,
+                        _ => TpmResult::NotConfigured,
                     };
-                    match result {
-                        ChecksumResult::Skipped => {
-                            report.unlockable = true;
-                            TargetState::Initrd(
+                    if let TpmResult::Failed(reason) = &tpm {
+                        note(Severity::Error, reason.clone());
+                    }
+                    if let TpmResult::Failed(reason) = &tpm {
+                        TargetState::Initrd(format!("refusing to unlock: {reason}"))
+                    } else {
+                        match result {
+                            ChecksumResult::Skipped => {
+                                report.unlockable = true;
+                                TargetState::Initrd(
                                 "waiting for its passphrase (checksum is verified before unlocking)".into(),
                             )
-                        }
-                        ChecksumResult::Passed => match tpm {
-                            TpmResult::Passed => {
-                                report.unlockable = true;
-                                TargetState::Initrd("checksum and TPM PCRs verified".into())
                             }
-                            TpmResult::Failed(reason) => {
+                            ChecksumResult::Passed => {
+                                report.unlockable = true;
+                                TargetState::Initrd(
+                                    if tpm == TpmResult::Passed {
+                                        "checksum, signature and TPM PCRs verified"
+                                    } else {
+                                        "checksum and signature verified"
+                                    }
+                                    .into(),
+                                )
+                            }
+                            ChecksumResult::NotConfigured => {
+                                report.unlockable = true;
+                                TargetState::Initrd(
+                                    if tpm == TpmResult::Passed {
+                                        "waiting for its passphrase (TPM PCRs verified, initrd not)"
+                                    } else {
+                                        "waiting for its passphrase (not verified)"
+                                    }
+                                    .into(),
+                                )
+                            }
+                            ChecksumResult::Failed(reason) => {
                                 note(Severity::Error, reason.clone());
                                 TargetState::Initrd(format!("refusing to unlock: {reason}"))
                             }
-                            _ => {
-                                report.unlockable = true;
-                                TargetState::Initrd("checksum and signature verified".into())
-                            }
-                        },
-                        ChecksumResult::NotConfigured => {
-                            report.unlockable = true;
-                            TargetState::Initrd("waiting for its passphrase (not verified)".into())
-                        }
-                        ChecksumResult::Failed(reason) => {
-                            note(Severity::Error, reason.clone());
-                            TargetState::Initrd(format!("refusing to unlock: {reason}"))
                         }
                     }
                 }

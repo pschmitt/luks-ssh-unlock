@@ -34,11 +34,13 @@ options and the container interface are compatible.
 - The dashboard opens a target's console or desktop only when asked (`o`, or
   Enter in its pane), no longer as soon as the target is selected.
   `--auto-open-consoles` or `tui.autoOpenConsoles` brings that back.
-- Optional measured-boot gate: `initrdCheck.tpm` (or `INITRD_TPM_PCR_FILE`)
-  refuses to unlock unless the target's TPM PCRs match a baseline collected
-  from the booted host, stamped with the checksum baseline it was collected
-  with. The measurer reads the PCRs from sysfs, so no `tpm2-tools` is needed;
-  a TPM quote is not verified. Off by default.
+- Optional measured-boot gate: `initrdCheck.tpm.enable` (`INITRD_TPM_ENABLE`,
+  or `INITRD_TPM_PCR_FILE` for a baseline you manage) refuses to unlock
+  unless the target's TPM PCRs match the ones collected from the booted host
+  at its previous boot. Defaults to PCR 7 (Secure Boot state); PCRs extended
+  after the initrd are rejected. The measurer reads the PCRs from
+  `/sys/class/tpm`, so no `tpm2-tools` is needed; a TPM quote is not
+  verified. Off by default.
 
 - Holds: `luks-ssh-unlock hold TARGET [--reason TEXT] [--by WHO]`, `release
   TARGET` and `holds [--json]` stop the passphrase from being sent to a target

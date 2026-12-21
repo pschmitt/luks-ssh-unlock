@@ -275,7 +275,7 @@ fn report(host: &str, outcome: &Outcome, took: Duration) -> Option<Report> {
         }),
         checksum_file: checks.baseline.then(|| "(configured)".to_string()),
         signature_required: checks.signature_required,
-        tpm_pcr_file: None,
+        tpm_pcr_file: checks.tpm_pcrs.then(|| "(configured)".to_string()),
         host_keys_pinned: checks.host_keys_pinned,
         baseline_refreshed: d.baseline_refreshed.and_then(local_time),
         uptime: d.uptime_secs.map(crate::status::format_uptime),
@@ -342,6 +342,7 @@ mod tests {
             integrity,
             host_keys_pinned: pinned,
             signature_required: false,
+            tpm_pcrs: false,
         }
     }
 
