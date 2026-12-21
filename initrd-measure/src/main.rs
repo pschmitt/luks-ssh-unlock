@@ -35,7 +35,7 @@ Usage: initrd-measure [--format 1|2] live-root [--root DIR]
   auto       live-root inside an initrd (/etc/initrd-release exists),
              image otherwise.
   pcrs       Print the TPM PCR values of INDEX (0-23) from DIR (default
-             /sys/kernel/security/tpm0), one `PCR <index> <bank> <hex>`
+             /sys/class/tpm/tpm0), one `PCR <index> <bank> <hex>`
              line each. BANK is sha1, sha256, sha384 or sha512
              (default: sha256).
 

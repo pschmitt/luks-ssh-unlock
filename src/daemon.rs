@@ -81,7 +81,9 @@ impl Ctx {
 
         if self.healthcheck()? {
             self.fetch_initrd_checksum()?;
-            self.fetch_tpm_pcrs()?;
+            // The PCRs only change across a reboot: collect them once per
+            // boot this daemon sees.
+            self.fetch_tpm_pcrs(self.state != Some(State::Booted))?;
             self.transition(
                 State::Booted,
                 Level::Info,

@@ -2,26 +2,28 @@
 //! baseline collected from the booted host.
 //!
 //! The initrd checksum measures files, on the system it measures. The PCRs
-//! are measured by firmware and kernel while booting, so they cover the
-//! boot chain, the kernel and its command line — what the checksum cannot
-//! see. They are only known after a real boot, so unlike the checksum
-//! baseline they are collected from the booted host (like the fetch of
-//! `/etc/initrd-checksum/`) and stamped with the SHA-256 of the checksum
-//! baseline they were collected with, so a stale PCR baseline cannot
-//! legitimise a new initrd.
+//! are extended by the firmware while booting, so they cover what the
+//! checksum cannot see: the firmware, its configuration and the Secure Boot
+//! state. They are only known after a real boot, so they are collected from
+//! the booted host and compared at the next boot. That only works for PCRs
+//! that stay the same from one boot to the next: PCR 7 (Secure Boot state,
+//! the default) and the firmware PCRs 0-3. PCR 4 and 8-9 measure the boot
+//! loader, kernel and initrd, which change with every generation, and the
+//! booted host's 10, 11 and 15 are extended after the initrd, so they never
+//! match it (settings refuse those).
 //!
-//! The gate is opt-in (`INITRD_TPM_PCR_FILE`) and fails closed: a missing,
-//! malformed or stale baseline, or a PCR that differs, refuses the unlock.
-//! It is not a quote: nothing proves the PCR values came from this machine's
-//! TPM, only that the initrd's sysfs reports them. A TPM quote, verified
-//! against the TPM's endorsement key, would.
+//! The gate is opt-in (`INITRD_TPM_ENABLE` or `INITRD_TPM_PCR_FILE`) and
+//! fails closed: a missing or malformed baseline, or a PCR that differs,
+//! refuses the unlock. It is not a quote: nothing proves the PCR values came
+//! from this machine's TPM, only that the initrd's sysfs reports them. A TPM
+//! quote, verified against the TPM's endorsement key, would.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::Result;
-use sha2::{Digest, Sha256};
 
 use crate::ctx::Ctx;
 
@@ -34,7 +36,7 @@ pub enum TpmResult {
     Failed(String),
 }
 
-/// One PCR line of a baseline: `PCR <index> <bank> <hex>`.
+/// One PCR line: `PCR <index> <bank> <hex>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Pcr {
     index: u32,
@@ -42,34 +44,17 @@ struct Pcr {
     hex: String,
 }
 
-/// A PCR baseline as collected from the booted host.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Baseline {
-    stamp: Option<String>,
-    pcrs: Vec<Pcr>,
-}
-
-/// The `# checksum <hex>` stamp line: the SHA-256 of the checksum baseline
-/// this PCR baseline was collected with.
-const STAMP_PREFIX: &str = "# checksum ";
-
-fn parse_baseline(text: &str) -> std::result::Result<Baseline, String> {
-    let mut stamp = None;
+/// Parse `PCR <index> <bank> <hex>` lines; blank lines and `#` comments are
+/// skipped.
+fn parse_pcrs(text: &str) -> std::result::Result<Vec<Pcr>, String> {
     let mut pcrs = Vec::new();
     for line in text.lines() {
         let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(hex) = line.strip_prefix(STAMP_PREFIX) {
-            if !is_hex(hex, 64) {
-                return Err(format!("malformed checksum stamp {hex:?}"));
-            }
-            stamp = Some(hex.to_ascii_lowercase());
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let mut fields = line.split_whitespace();
-        let (Some(kind), Some(index), Some(bank), Some(hex), None) = (
+        let (Some("PCR"), Some(index), Some(bank), Some(hex), None) = (
             fields.next(),
             fields.next(),
             fields.next(),
@@ -78,16 +63,16 @@ fn parse_baseline(text: &str) -> std::result::Result<Baseline, String> {
         ) else {
             return Err(format!("malformed PCR line {line:?}"));
         };
-        if kind != "PCR" {
-            return Err(format!("malformed PCR line {line:?}"));
-        }
         let index: u32 = index
             .parse()
             .map_err(|_| format!("PCR index {index:?} is not a number"))?;
         if index > 23 {
             return Err(format!("PCR index {index} is out of range (0-23)"));
         }
-        if !is_hex(hex, 0) {
+        if hex.is_empty()
+            || !hex.len().is_multiple_of(2)
+            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return Err(format!("PCR {index} value {hex:?} is not hex"));
         }
         pcrs.push(Pcr {
@@ -97,48 +82,74 @@ fn parse_baseline(text: &str) -> std::result::Result<Baseline, String> {
         });
     }
     if pcrs.is_empty() {
-        return Err("baseline has no PCR lines".into());
+        return Err("no PCR lines".into());
     }
-    Ok(Baseline { stamp, pcrs })
+    Ok(pcrs)
 }
 
-fn is_hex(text: &str, len: usize) -> bool {
-    (len == 0 || text.len() == len)
-        && !text.is_empty()
-        && text.len().is_multiple_of(2)
-        && text.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data)
+/// The configured PCRs as `(index, hex)` in the configured order, or why
+/// `pcrs` does not cover exactly them, once each, in `bank`.
+fn select(
+    pcrs: &[Pcr],
+    indices: &[u32],
+    bank: &str,
+) -> std::result::Result<Vec<(u32, String)>, String> {
+    let mut out = Vec::with_capacity(indices.len());
+    for &index in indices {
+        let mut found = pcrs.iter().filter(|p| p.index == index && p.bank == bank);
+        match (found.next(), found.next()) {
+            (Some(p), None) => out.push((index, p.hex.clone())),
+            (None, _) => return Err(format!("PCR {index} ({bank}) is missing")),
+            (Some(_), Some(_)) => return Err(format!("PCR {index} ({bank}) is listed twice")),
+        }
+    }
+    if let Some(extra) = pcrs
         .iter()
-        .fold(String::with_capacity(64), |mut s, b| {
-            use std::fmt::Write as _;
-            let _ = write!(s, "{b:02x}");
-            s
-        })
+        .find(|p| p.bank != bank || !indices.contains(&p.index))
+    {
+        return Err(format!(
+            "PCR {} ({}) is not configured",
+            extra.index, extra.bank
+        ));
+    }
+    Ok(out)
 }
 
-/// The PCR baseline next to the checksum baseline of a fetched host:
-/// `<dir>/<hostname>/initrd-checksum/pcrs`.
-fn default_pcr_file(dir: &Path, hostname: &str) -> PathBuf {
-    dir.join(hostname).join("initrd-checksum").join("pcrs")
+/// Compare the baseline with the running PCRs; `Err` lists the PCRs that
+/// differ.
+fn compare(
+    expected: &[(u32, String)],
+    actual: &[(u32, String)],
+) -> std::result::Result<(), String> {
+    let differs: Vec<String> = expected
+        .iter()
+        .filter(|(index, hex)| {
+            actual
+                .iter()
+                .find(|(i, _)| i == index)
+                .is_none_or(|(_, h)| h != hex)
+        })
+        .map(|(index, _)| index.to_string())
+        .collect();
+    if differs.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "TPM PCRs differ from their baseline: {}",
+            differs.join(",")
+        ))
+    }
+}
+
+fn render(pcrs: &[(u32, String)], bank: &str) -> String {
+    pcrs.iter()
+        .map(|(index, hex)| format!("PCR {index} {bank} {hex}\n"))
+        .collect()
 }
 
 impl Ctx {
-    /// The PCR baseline this check uses: the configured file, else the one
-    /// fetched with the checksum baseline. `None` disables the gate.
-    fn pcr_baseline_path(&self) -> Option<PathBuf> {
-        self.s.initrd.tpm_pcr_file.clone().or_else(|| {
-            self.s
-                .initrd
-                .dir
-                .as_ref()
-                .map(|d| default_pcr_file(d, &self.s.hostname))
-        })
-    }
-
-    /// The `--pcr` arguments for the measurer, in the configured order.
+    /// The `--bank`/`--pcr` arguments for the measurer, in the configured
+    /// order.
     fn pcr_args(&self) -> Vec<String> {
         let mut args = vec!["--bank".to_string(), self.s.initrd.tpm_pcr_bank.clone()];
         for index in &self.s.initrd.tpm_pcrs {
@@ -148,9 +159,10 @@ impl Ctx {
         args
     }
 
-    /// Read the running PCRs of the target, through the same SSH transport
-    /// as the checksum check.
-    fn read_remote_pcrs(&self) -> Result<std::result::Result<Vec<Pcr>, String>> {
+    /// Read the configured PCRs of the target, through the same SSH
+    /// transport as the checksum check. `Ok(Err)` is a failed read, `Err` an
+    /// aborted one (timeout).
+    fn read_remote_pcrs(&self) -> Result<std::result::Result<Vec<(u32, String)>, String>> {
         let script = &self.s.initrd.script;
         let mut cmd = Command::new(script);
         cmd.arg("pcrs")
@@ -180,64 +192,34 @@ impl Ctx {
                 .map(str::to_string)
                 .unwrap_or_else(|| "reading the TPM PCRs failed".into())));
         }
-        let parsed =
-            parse_baseline(&out.stdout).map_err(|why| format!("unusable PCR output: {why}"));
-        Ok(parsed.map(|b| b.pcrs))
+        let i = &self.s.initrd;
+        Ok(parse_pcrs(&out.stdout)
+            .and_then(|pcrs| select(&pcrs, &i.tpm_pcrs, &i.tpm_pcr_bank))
+            .map_err(|why| format!("unusable PCR output: {why}")))
     }
 
-    /// Compare the running PCRs with the stored baseline. Err is a reason
-    /// to refuse; `Ok(Err)` is a failed check, `Err` an aborted one.
+    /// Compare the running PCRs with the stored baseline.
     pub fn check_tpm_pcrs(&self) -> Result<TpmResult> {
-        let Some(baseline) = self.pcr_baseline_path() else {
+        let Some(baseline) = &self.s.initrd.tpm_pcr_file else {
             return Ok(TpmResult::NotConfigured);
         };
-        let Ok(text) = fs::read_to_string(&baseline) else {
+        let Ok(text) = fs::read_to_string(baseline) else {
             return Ok(TpmResult::Failed(format!(
-                "PCR baseline {} is not readable (has it been fetched from the booted host yet?)",
+                "PCR baseline {} is not readable (has it been collected from the booted host yet?)",
                 baseline.display()
             )));
         };
-        let expected = match parse_baseline(&text) {
-            Ok(expected) => expected,
-            Err(why) => {
-                return Ok(TpmResult::Failed(format!(
-                    "PCR baseline {} is malformed: {why}",
-                    baseline.display()
-                )));
-            }
-        };
-        if expected.pcrs.len() != self.s.initrd.tpm_pcrs.len()
-            || expected.pcrs.iter().map(|p| p.index).collect::<Vec<_>>() != self.s.initrd.tpm_pcrs
-            || expected
-                .pcrs
-                .iter()
-                .any(|p| p.bank != self.s.initrd.tpm_pcr_bank)
-        {
-            return Ok(TpmResult::Failed(format!(
-                "PCR baseline {} does not cover the configured PCRs ({}) in bank {}",
-                baseline.display(),
-                self.s
-                    .initrd
-                    .tpm_pcrs
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-                self.s.initrd.tpm_pcr_bank
-            )));
-        }
-
-        // A PCR baseline collected with another checksum baseline proves
-        // nothing about this one: it may predate the initrd being checked.
-        if let Some(stamp) = &expected.stamp
-            && let Some(checksum) = &self.s.initrd.file
-            && let Ok(data) = fs::read(checksum)
-            && sha256_hex(&data) != *stamp
-        {
-            return Ok(TpmResult::Failed(
-                "the PCR baseline was collected with a different checksum baseline".into(),
-            ));
-        }
+        let i = &self.s.initrd;
+        let expected =
+            match parse_pcrs(&text).and_then(|p| select(&p, &i.tpm_pcrs, &i.tpm_pcr_bank)) {
+                Ok(expected) => expected,
+                Err(why) => {
+                    return Ok(TpmResult::Failed(format!(
+                        "PCR baseline {} does not match the configuration: {why}",
+                        baseline.display()
+                    )));
+                }
+            };
 
         self.log.info(format!(
             "Verifying the TPM PCRs of {} against their baseline",
@@ -247,30 +229,8 @@ impl Ctx {
             Ok(actual) => actual,
             Err(why) => return Ok(TpmResult::Failed(why)),
         };
-        let mut by_index: Vec<(u32, &str)> =
-            actual.iter().map(|p| (p.index, p.hex.as_str())).collect();
-        by_index.sort_by_key(|(index, _)| *index);
-        let mut expected: Vec<(u32, &str)> = expected
-            .pcrs
-            .iter()
-            .map(|p| (p.index, p.hex.as_str()))
-            .collect();
-        expected.sort_by_key(|(index, _)| *index);
-        let differs: Vec<u32> = by_index
-            .iter()
-            .zip(&expected)
-            .filter(|((ai, av), (ei, ev))| ai != ei || av != ev)
-            .map(|((ai, _), _)| *ai)
-            .collect();
-        if !differs.is_empty() || by_index.len() != expected.len() {
-            return Ok(TpmResult::Failed(format!(
-                "TPM PCRs differ from their baseline: {}",
-                differs
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )));
+        if let Err(why) = compare(&expected, &actual) {
+            return Ok(TpmResult::Failed(why));
         }
         self.log.info(format!(
             "The TPM PCRs of {} match their baseline",
@@ -279,26 +239,26 @@ impl Ctx {
         Ok(TpmResult::Passed)
     }
 
-    /// Collect the booted host's PCRs into the fetched baseline directory,
-    /// stamped with the checksum baseline the fetch just copied. Best
-    /// effort: a host without a TPM, or without the sysfs files, keeps the
-    /// previous PCR baseline (or none, and the gate stays disabled until
-    /// one exists).
-    pub fn fetch_tpm_pcrs(&self) -> Result<()> {
-        if self.s.initrd.dir.is_none() {
+    /// Collect the booted host's PCRs into the fetched baseline directory.
+    /// Only when the gate collects its own baseline, and only on a new boot
+    /// (`refresh`, when the target was not seen booted by the previous
+    /// check) or when there is no baseline yet: the PCRs change only when
+    /// the target reboots. Best effort: a failure keeps the previous
+    /// baseline, or none, and the gate refuses until one is collected.
+    pub fn fetch_tpm_pcrs(&self, refresh: bool) -> Result<()> {
+        let i = &self.s.initrd;
+        let (true, Some(baseline)) = (i.tpm_pcr_fetch, &i.tpm_pcr_file) else {
+            return Ok(());
+        };
+        if !refresh && baseline.is_file() {
             return Ok(());
         }
-        let Some(baseline) = self.pcr_baseline_path() else {
+        let Some(dir) = baseline.parent() else {
             return Ok(());
         };
-        let Some(checksum) = self.s.initrd.file.clone() else {
-            return Ok(());
-        };
-        if let Some(parent) = baseline.parent()
-            && let Err(e) = fs::create_dir_all(parent)
-        {
+        if let Err(e) = fs::create_dir_all(dir) {
             self.log
-                .warn(format!("Cannot create {}: {e}", parent.display()));
+                .warn(format!("Cannot create {}: {e}", dir.display()));
             return Ok(());
         }
         let actual = match self.read_remote_pcrs()? {
@@ -311,95 +271,124 @@ impl Ctx {
                 return Ok(());
             }
         };
-        let stamp = fs::read(&checksum).ok().map(|data| sha256_hex(&data));
-        let mut text = String::new();
-        if let Some(stamp) = stamp {
-            text.push_str(&format!("{STAMP_PREFIX}{stamp}\n"));
+        let text = render(&actual, &i.tpm_pcr_bank);
+        // The host directory lock fetch_initrd_checksum takes too.
+        let host_dir = dir.parent().unwrap_or(dir);
+        let lock = fs::File::open(host_dir)?;
+        // SAFETY: the descriptor belongs to `lock`, which remains open until
+        // this function returns. flock does not access Rust memory.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
         }
-        for pcr in &actual {
-            text.push_str(&format!("PCR {} {} {}\n", pcr.index, pcr.bank, pcr.hex));
-        }
-        // Write next to the target and rename, so a reader never sees a
-        // half-written baseline.
-        let tmp = baseline.with_extension("pcrs.tmp");
-        if let Err(e) = fs::write(&tmp, &text) {
+        if fs::read_to_string(baseline).ok().as_deref() == Some(text.as_str()) {
             self.log
-                .warn(format!("Cannot write {}: {e}", tmp.display()));
+                .debug(format!("TPM PCR baseline of {} unchanged", self.s.hostname));
             return Ok(());
         }
-        if let Err(e) = fs::rename(&tmp, &baseline) {
+        if let Err(e) = write_atomically(baseline, &text) {
             self.log
-                .warn(format!("Cannot install {}: {e}", baseline.display()));
-            let _ = fs::remove_file(&tmp);
+                .warn(format!("Cannot write {}: {e}", baseline.display()));
             return Ok(());
         }
-        self.log.debug(format!(
-            "Collected the TPM PCR baseline of {}",
+        self.log.info(format!(
+            "Updated the stored TPM PCR baseline of {}",
             self.s.hostname
         ));
         Ok(())
     }
 }
 
+/// Write next to `path` and rename, so a reader never sees a half-written
+/// baseline.
+fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn pcr(index: u32, bank: &str, hex: &str) -> Pcr {
+        Pcr {
+            index,
+            bank: bank.into(),
+            hex: hex.into(),
+        }
+    }
+
     #[test]
-    fn parses_a_baseline_with_stamp() {
-        let stamp = "ab".repeat(32);
-        let baseline = parse_baseline(&format!(
-            "# checksum {stamp}\nPCR 2 sha256 aa\nPCR 7 sha256 bb\n"
-        ))
-        .unwrap();
-        assert_eq!(baseline.stamp.as_deref(), Some(stamp.as_str()));
+    fn parses_pcr_lines() {
         assert_eq!(
-            baseline.pcrs,
-            vec![
-                Pcr {
-                    index: 2,
-                    bank: "sha256".into(),
-                    hex: "aa".into()
-                },
-                Pcr {
-                    index: 7,
-                    bank: "sha256".into(),
-                    hex: "bb".into()
-                },
-            ]
+            parse_pcrs("# collected\nPCR 2 sha256 AA\n\nPCR 7 sha256 bb\n").unwrap(),
+            vec![pcr(2, "sha256", "aa"), pcr(7, "sha256", "bb")]
         );
     }
 
     #[test]
-    fn parses_a_baseline_without_stamp() {
-        let baseline = parse_baseline("PCR 2 sha256 AA\n").unwrap();
-        assert_eq!(baseline.stamp, None);
-        assert_eq!(baseline.pcrs[0].hex, "aa");
-    }
-
-    #[test]
-    fn rejects_malformed_baselines() {
+    fn rejects_malformed_lines() {
         for text in [
             "",
+            "# only a comment\n",
             "PCR 2 sha256\n",
             "PCR 2 sha256 aa extra\n",
             "PCR x sha256 aa\n",
             "PCR 24 sha256 aa\n",
             "PCR 2 sha256 zz\n",
             "PCR 2 sha256 abc\n",
-            "# checksum xyz\nPCR 2 sha256 aa\n",
             "FOO 2 sha256 aa\n",
         ] {
-            assert!(parse_baseline(text).is_err(), "{text:?}");
+            assert!(parse_pcrs(text).is_err(), "{text:?}");
         }
     }
 
     #[test]
-    fn hex_lengths() {
-        assert!(is_hex("aa", 0));
-        assert!(is_hex(&"ab".repeat(32), 64));
-        assert!(!is_hex("a", 0));
-        assert!(!is_hex("aa", 64));
-        assert!(!is_hex("", 0));
+    fn selects_exactly_the_configured_pcrs() {
+        let pcrs = [pcr(7, "sha256", "bb"), pcr(2, "sha256", "aa")];
+        assert_eq!(
+            select(&pcrs, &[2, 7], "sha256").unwrap(),
+            vec![(2, "aa".into()), (7, "bb".into())]
+        );
+        // Missing, extra, wrong bank or duplicated PCRs do not cover the
+        // configuration.
+        assert!(select(&pcrs, &[2, 4, 7], "sha256").is_err());
+        assert!(select(&pcrs, &[7], "sha256").is_err());
+        assert!(select(&pcrs, &[2, 7], "sha1").is_err());
+        let twice = [pcr(7, "sha256", "bb"), pcr(7, "sha256", "cc")];
+        assert!(select(&twice, &[7], "sha256").is_err());
+    }
+
+    #[test]
+    fn compares_values() {
+        let expected = vec![(2, "aa".to_string()), (7, "bb".to_string())];
+        assert!(compare(&expected, &expected.clone()).is_ok());
+        let err = compare(&expected, &[(2, "aa".into()), (7, "cc".into())]).unwrap_err();
+        assert!(err.ends_with(": 7"), "{err}");
+        let err = compare(&expected, &[(7, "bb".into())]).unwrap_err();
+        assert!(err.ends_with(": 2"), "{err}");
+    }
+
+    #[test]
+    fn renders_what_it_parses() {
+        let values = vec![(0, "00".to_string()), (7, "ff".to_string())];
+        let text = render(&values, "sha256");
+        let parsed = parse_pcrs(&text).unwrap();
+        assert_eq!(select(&parsed, &[0, 7], "sha256").unwrap(), values);
+    }
+
+    #[test]
+    fn writes_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pcrs");
+        write_atomically(&path, "PCR 7 sha256 aa\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "PCR 7 sha256 aa\n");
+        assert!(!dir.path().join(".pcrs.tmp").exists());
     }
 }

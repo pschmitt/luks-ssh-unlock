@@ -147,14 +147,9 @@ impl SystemBackend {
         s.once = true;
         s.debug = false;
         s.notify = Notifications::default();
-        // The default PCR baseline lives with the fetched checksum baseline,
-        // so resolve it before the fetch directory is dropped below.
-        if s.initrd.tpm_pcr_file.is_none()
-            && let Some(dir) = &s.initrd.dir
-        {
-            s.initrd.tpm_pcr_file =
-                Some(dir.join(&s.hostname).join("initrd-checksum").join("pcrs"));
-        }
+        // The helper never collects baselines; the PCR baseline (resolved
+        // from the fetch directory by the settings) is only read.
+        s.initrd.tpm_pcr_fetch = false;
         s.initrd.dir = None;
         s.initrd.script = script.clone().unwrap_or_default();
         s.tmpdir = self.scratch.clone();
@@ -348,6 +343,7 @@ impl Backend for SystemBackend {
                 integrity,
                 host_keys_pinned: report.host_keys_pinned,
                 signature_required: report.signature_required,
+                tpm_pcrs: ctx.s.initrd.tpm_pcr_file.is_some(),
             },
             details: Some(details(&ctx.s, &report)),
         })
@@ -379,6 +375,7 @@ impl Backend for SystemBackend {
                 integrity: unlock_integrity(state, force, baseline),
                 host_keys_pinned: !force && ctx.s.has_regular_host_keys() && pinned,
                 signature_required: !force && ctx.s.initrd.require_signature,
+                tpm_pcrs: !force && ctx.s.initrd.tpm_pcr_file.is_some(),
             },
         })
     }

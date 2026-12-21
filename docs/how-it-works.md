@@ -21,11 +21,10 @@ next one starts after `SLEEP_INTERVAL`.
    compare the running initrd with the baseline using the `initrd-checksum`
    helper. A missing baseline, a bad signature or a difference refuses the
    unlock.
-5. **Measured boot.** With a TPM PCR baseline (`INITRD_TPM_PCR_FILE`), read
-   the running PCRs through the same uploaded measurer and compare them with
-   the baseline collected from the booted host. A missing, stale or
-   differing baseline refuses the unlock. See
-   [measured boot](#measured-boot-tpm-pcrs).
+5. **Measured boot.** With the TPM gate enabled, read the running PCRs
+   through the same uploaded measurer and compare them with the baseline
+   collected from the booted host. A missing baseline or a differing PCR
+   refuses the unlock. See [measured boot](#measured-boot-tpm-pcrs).
 6. **Unlock.** Send the passphrase with the configured method.
 
 With `--ipv4` or `--ipv6`, the target is resolved once per check (through the
@@ -83,24 +82,40 @@ TPM is the tool for that.
 
 ## Measured boot (TPM PCRs)
 
-With `initrdCheck.tpm.enable` (or `INITRD_TPM_PCR_FILE`), the unlock also
-requires the target's TPM PCRs to match a baseline. The PCRs are measured
-by firmware and kernel while booting, so they cover the boot chain, the
-kernel and its command line — what the file checksum cannot see. With
+With `initrdCheck.tpm.enable` (`INITRD_TPM_ENABLE`), the unlock also
+requires the target's TPM PCRs to match a baseline. The firmware extends
+the PCRs while booting, so they cover what the file checksum cannot see:
+the firmware, its settings and the Secure Boot state. With
 [Lanzaboote](https://github.com/nix-community/lanzaboote) and Secure Boot,
-PCR 7 (Secure Boot state) and PCR 2 (firmware) change when the boot chain
-is tampered with; PCR 4 covers the boot device.
+PCR 7 changes when Secure Boot is turned off or the boot chain is signed
+with other keys.
 
-The PCRs can only be read after a real boot, so the baseline is collected
-from the booted host: every successful healthcheck fetches it (through the
-same SSH transport, with the same uploaded measurer, reading
-`/sys/kernel/security/tpm0/pcr-*`) into
-`<dir>/<hostname>/initrd-checksum/pcrs`, stamped with the SHA-256 of the
-checksum baseline it was collected with. The gate refuses an unlock when
-the stamp does not match the current checksum baseline, so a PCR baseline
-from an older generation cannot legitimise a new initrd. The default PCRs
-are 2, 4 and 7 in the `sha256` bank; PCRs 8–12 (kernel and command line)
-change with every generation, so they only help if the kernel is pinned.
+The PCRs of a boot can only be read once it has happened, so the baseline
+is the previous boot's: the first time the unlocker sees the host booted
+after a reboot (or when there is no baseline yet), it reads the PCRs over
+SSH with the uploaded measurer, from
+`/sys/class/tpm/tpm0/pcr-<bank>/<index>`, and writes them to
+`<dir>/<hostname>/initrd-checksum/pcrs`. Until a baseline exists, unlocks
+are refused. The target needs a TPM 2.0, its kernel driver (`tpm_crb` or
+`tpm_tis`) in the initrd, and Linux 5.12 or later; no `tpm2-tools`.
+
+Only PCRs that stay the same from one boot to the next work:
+
+- **7** (Secure Boot state and the keys that verified the boot chain), the
+  default.
+- **0-3** (firmware code, settings, option ROMs): they change with a
+  firmware update or a changed setting, and the next unlock is refused.
+- **4, 8, 9** (boot loader, kernel, initrd, command line): with Lanzaboote
+  or systemd-boot they change with every generation, so every reboot into
+  a new one is refused. Use them only with a pinned boot chain.
+- **10, 11, 15-23** are extended after the initrd (IMA, systemd's boot
+  phases, the machine ID), so the booted host's values never match the
+  initrd's. They are rejected.
+
+After a legitimate change (a firmware update, new Secure Boot keys), unlock
+once with `--force` after checking the target; the next boot the unlocker
+sees refreshes the baseline. Like the checksum baseline, it trusts what the
+booted host reports.
 
 This is a PCR *value* check, not attestation: nothing proves the values
 came from this machine's TPM rather than its sysfs, so a target whose

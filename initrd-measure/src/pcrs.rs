@@ -1,21 +1,19 @@
 //! TPM 2.0 PCR values from sysfs, for the controller's measured-boot gate.
 //!
-//! The kernel exposes each PCR's current value per algorithm bank in
-//! `/sys/kernel/security/tpm0/pcr-<n>`, one `bank: hex` line per bank. No TPM
-//! driver or `tpm2-tools` is needed: a static binary can read the files.
-//! The values are what firmware and the kernel measured while booting, so
-//! they cover what the file checksum does not: the boot chain, the kernel
-//! and its command line. They are only known after a real boot, so the
-//! controller collects them from the booted host and compares them at the
-//! next boot.
+//! Since Linux 5.12 the TPM driver exposes each PCR's current value as
+//! `/sys/class/tpm/tpm0/pcr-<bank>/<index>`, one hex line per file. The
+//! kernel's TPM driver (`tpm_crb` or `tpm_tis`) must be loaded, but no
+//! `tpm2-tools`: a static binary can read the files, as any user. The values
+//! are what firmware and boot loader extended while booting; the controller
+//! collects them from the booted host and compares them at the next boot.
 
 use std::fs;
 use std::path::Path;
 
 use crate::{Error, Result};
 
-/// Where the kernel exposes the PCRs (securityfs).
-pub const DEFAULT_DIR: &str = "/sys/kernel/security/tpm0";
+/// The TPM's sysfs class directory.
+pub const DEFAULT_DIR: &str = "/sys/class/tpm/tpm0";
 
 /// The highest PCR index a TPM 2.0 has.
 pub const MAX_PCR: u32 = 23;
@@ -23,8 +21,8 @@ pub const MAX_PCR: u32 = 23;
 /// The banks a TPM 2.0 can offer, as sysfs names them.
 pub const BANKS: &[&str] = &["sha1", "sha256", "sha384", "sha512"];
 
-/// The PCR values of `indices` in `dir`, as `(index, hex)` pairs in index
-/// order. The hex is lower-case, as the kernel prints it.
+/// The PCR values of `indices` in `dir`, as `(index, hex)` pairs in the
+/// order given. The hex is lower-case.
 pub fn read(dir: &Path, indices: &[u32], bank: &str) -> Result<Vec<(u32, String)>> {
     if !BANKS.contains(&bank) {
         return Err(Error::Failed(format!(
@@ -32,14 +30,21 @@ pub fn read(dir: &Path, indices: &[u32], bank: &str) -> Result<Vec<(u32, String)
             BANKS.join(", ")
         )));
     }
+    let bank_dir = dir.join(format!("pcr-{bank}"));
+    if !bank_dir.is_dir() {
+        return Err(Error::Failed(format!(
+            "{} does not exist: no TPM 2.0, its driver is not loaded, the kernel is older than 5.12, or the TPM has no {bank} bank",
+            bank_dir.display()
+        )));
+    }
     let mut values = Vec::with_capacity(indices.len());
     for &index in indices {
-        let path = dir.join(format!("pcr-{index}"));
+        let path = bank_dir.join(index.to_string());
         let text = fs::read_to_string(&path)
             .map_err(|e| Error::io(&format!("reading PCR {index} at {}", path.display()), e))?;
-        let value = parse_bank(&text, bank).ok_or_else(|| {
+        let value = parse_value(&text).ok_or_else(|| {
             Error::Failed(format!(
-                "PCR {index} has no {bank} bank ({} does not list it)",
+                "PCR {index} at {} is not a hex value",
                 path.display()
             ))
         })?;
@@ -48,26 +53,11 @@ pub fn read(dir: &Path, indices: &[u32], bank: &str) -> Result<Vec<(u32, String)
     Ok(values)
 }
 
-/// The hex value of `bank` in a sysfs PCR file: one `bank: hex` line each.
-/// Returns `None` when the bank is absent or its hex is malformed.
-fn parse_bank(text: &str, bank: &str) -> Option<String> {
-    for line in text.lines() {
-        let Some((name, hex)) = line.split_once(':') else {
-            continue;
-        };
-        if name.trim() != bank {
-            continue;
-        }
-        let hex = hex.trim().to_ascii_lowercase();
-        if hex.is_empty()
-            || !hex.len().is_multiple_of(2)
-            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return None;
-        }
-        return Some(hex);
-    }
-    None
+/// The hex value of a sysfs PCR file, lower-case; `None` if malformed.
+fn parse_value(text: &str) -> Option<String> {
+    let hex = text.trim().to_ascii_lowercase();
+    (!hex.is_empty() && hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(hex)
 }
 
 /// One output line per PCR: `PCR <index> <bank> <hex>`.
@@ -85,10 +75,13 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
-    fn dir_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+    /// A fake `/sys/class/tpm/tpm0`: `(bank, index, contents)` files.
+    fn dir_with(files: &[(&str, u32, &str)]) -> tempfile::TempDir {
         let dir = tempdir().unwrap();
-        for (name, text) in files {
-            fs::write(dir.path().join(name), text).unwrap();
+        for (bank, index, text) in files {
+            let bank_dir = dir.path().join(format!("pcr-{bank}"));
+            fs::create_dir_all(&bank_dir).unwrap();
+            fs::write(bank_dir.join(index.to_string()), text).unwrap();
         }
         dir
     }
@@ -96,12 +89,13 @@ mod tests {
     #[test]
     fn reads_the_requested_bank() {
         let dir = dir_with(&[
-            ("pcr-2", "sha1: aabb\nsha256: 00112233\nsha512: ff\n"),
-            ("pcr-7", "sha256: DEADbeef\nsha1: 00\n"),
+            ("sha1", 2, "AABB\n"),
+            ("sha256", 2, "00112233\n"),
+            ("sha256", 7, "DEADbeef\n"),
         ]);
         assert_eq!(
-            read(dir.path(), &[2, 7], "sha256").unwrap(),
-            vec![(2, "00112233".into()), (7, "deadbeef".into())]
+            read(dir.path(), &[7, 2], "sha256").unwrap(),
+            vec![(7, "deadbeef".into()), (2, "00112233".into())]
         );
         assert_eq!(
             read(dir.path(), &[2], "sha1").unwrap(),
@@ -111,7 +105,7 @@ mod tests {
 
     #[test]
     fn missing_pcr_or_bank_fails() {
-        let dir = dir_with(&[("pcr-2", "sha1: aabb\n")]);
+        let dir = dir_with(&[("sha1", 2, "aabb\n")]);
         assert!(read(dir.path(), &[2], "sha256").is_err());
         assert!(read(dir.path(), &[4], "sha1").is_err());
         assert!(read(dir.path(), &[2], "md5").is_err());
@@ -119,9 +113,11 @@ mod tests {
 
     #[test]
     fn malformed_hex_fails() {
-        let dir = dir_with(&[("pcr-2", "sha256: zz11\n")]);
+        let dir = dir_with(&[("sha256", 2, "zz11\n")]);
         assert!(read(dir.path(), &[2], "sha256").is_err());
-        let dir = dir_with(&[("pcr-2", "sha256: abc\n")]);
+        let dir = dir_with(&[("sha256", 2, "abc\n")]);
+        assert!(read(dir.path(), &[2], "sha256").is_err());
+        let dir = dir_with(&[("sha256", 2, "\n")]);
         assert!(read(dir.path(), &[2], "sha256").is_err());
     }
 

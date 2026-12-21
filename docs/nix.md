@@ -134,12 +134,11 @@ bumps reuse them from the cache.
   every target has a signed one, and set `initrdCheck.dir` so baselines are
   fetched.
 - `initrdCheck.tpm.enable` adds a measured-boot gate: the target's TPM PCRs
-  must match a baseline collected from the booted host (written to
-  `${dir}/${hostname}/initrd-checksum/pcrs`, stamped with the checksum
-  baseline it was collected with). Needs a TPM and a measured boot;
-  Lanzaboote / Secure Boot makes the firmware PCRs meaningful. The default
-  PCRs are 2, 4 and 7 in the `sha256` bank. Enable it only after the
-  baseline has been collected for the current generation, and keep
-  `initrdCheck.dir` set so it is refreshed on every healthcheck.
+  must match a baseline collected from the booted host once per boot
+  (written to `${dir}/${hostname}/initrd-checksum/pcrs`). Needs a TPM 2.0
+  with its driver in the initrd and `initrdCheck.dir`; Lanzaboote / Secure
+  Boot makes the default, PCR 7, meaningful. PCRs that change with every
+  generation (4, 8, 9) refuse every reboot into a new one; see
+  [measured boot](how-it-works.md#measured-boot-tpm-pcrs).
 
 `nix/module.nix` documents every option.

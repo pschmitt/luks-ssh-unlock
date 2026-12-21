@@ -570,10 +570,11 @@ in
                   INITRD_CHECKSUM_REQUIRE_SIGNATURE=1
                 ''}
                 ${optionalString initrdCheck.tpm.enable ''
+                  INITRD_TPM_ENABLE=1
                   ${optionalString (initrdCheck.tpm.file != null) ''
                     INITRD_TPM_PCR_FILE=${toString initrdCheck.tpm.file}
                   ''}
-                  INITRD_TPM_PCRES=${concatStringsSep "," (map toString initrdCheck.tpm.pcrs)}
+                  INITRD_TPM_PCRS=${concatStringsSep "," (map toString initrdCheck.tpm.pcrs)}
                   INITRD_TPM_PCR_BANK=${initrdCheck.tpm.bank}
                 ''}
               ''}
@@ -838,9 +839,8 @@ in
         without initrdCheck.tpm.file or initrdCheck.dir. The PCR baseline is
         collected from the booted host when the checksum baseline is fetched,
         which needs INITRD_CHECKSUM_DIR (via initrdCheck.dir); without either,
-        the gate fails closed forever ("PCR baseline is not readable"). Set
-        initrdCheck.dir, or initrdCheck.tpm.file to a baseline you manage
-        yourself.
+        the unlocker refuses to start. Set initrdCheck.dir, or
+        initrdCheck.tpm.file to a baseline you manage yourself.
       '';
     }) cfg.instances)
     ++ (mapAttrsToList (name: instance: {
@@ -1351,16 +1351,15 @@ in
                     type = types.submodule {
                       options = {
                         enable = mkEnableOption ''
-                          measured-boot gate: refuse to unlock unless the target's
-                          TPM PCRs match the baseline collected from the booted
-                          host (INITRD_TPM_PCR_FILE). The baseline is written to
-                          `''${dir}/''${hostname}/initrd-checksum/pcrs` when the
-                          checksum baseline is fetched, stamped with the checksum
-                          baseline it was collected with. Needs a TPM and a
-                          measured boot (Lanzaboote / Secure Boot makes the
-                          firmware PCRs meaningful); this is a PCR value check,
-                          not a TPM quote. Enable only once a baseline has
-                          been collected for the current generation
+                          measured-boot gate (INITRD_TPM_ENABLE): refuse to unlock
+                          unless the target's TPM PCRs match the baseline collected
+                          from the booted host. The unlocker reads the PCRs once per
+                          boot it sees and writes them to
+                          `''${dir}/''${hostname}/initrd-checksum/pcrs`; until
+                          then, unlocks are refused. Needs a TPM 2.0 with its kernel
+                          driver in the initrd and Linux 5.12 or later. Lanzaboote /
+                          Secure Boot makes PCR 7 meaningful. This is a PCR value
+                          check, not a TPM quote
                         '';
                         file = mkOption {
                           type = nullPathOrStr;
@@ -1373,18 +1372,22 @@ in
                           '';
                         };
                         pcrs = mkOption {
-                          type = types.listOf (types.ints.between 0 23);
-                          default = [
-                            2
-                            4
-                            7
-                          ];
+                          # 10, 11 and 15-23 are extended after the initrd, so the
+                          # booted host's values never match it.
+                          type = types.listOf (types.addCheck (types.ints.between 0 14) (i: i != 10 && i != 11));
+                          default = [ 7 ];
                           description = ''
-                            PCR indices to check (INITRD_TPM_PCRES). 2 is the
-                            firmware, 4 the boot device and 7 the Secure Boot
-                            state; the kernel and its command line are measured
-                            into 8-12, so add those only when the kernel is
-                            stable enough across generations.
+                            PCR indices to check (INITRD_TPM_PCRS). The baseline
+                            comes from the previous boot, so only PCRs that stay the
+                            same from boot to boot belong here: 7 (Secure Boot state
+                            and the keys that verified the boot chain) and, if you
+                            accept a refused unlock after every firmware update or
+                            setting change, 0-3. PCR 4 measures every EFI binary
+                            loaded, and 8-9 the kernel, initrd and command line:
+                            with Lanzaboote or systemd-boot they change with every
+                            generation, so each reboot into a new one is refused.
+                            10, 11 and 15 are extended after the initrd and are
+                            rejected.
                           '';
                         };
                         bank = mkOption {
