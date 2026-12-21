@@ -4619,6 +4619,7 @@ mod tests {
             healthcheck: healthcheck.map(Into::into),
             checksum_file: None,
             signature_required: false,
+            tpm_pcr_file: None,
             host_keys_pinned: true,
             baseline_refreshed: None,
             uptime: None,

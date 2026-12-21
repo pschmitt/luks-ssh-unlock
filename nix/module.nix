@@ -569,6 +569,13 @@ in
                 ${optionalString initrdCheck.requireSignature ''
                   INITRD_CHECKSUM_REQUIRE_SIGNATURE=1
                 ''}
+                ${optionalString initrdCheck.tpm.enable ''
+                  ${optionalString (initrdCheck.tpm.file != null) ''
+                    INITRD_TPM_PCR_FILE=${toString initrdCheck.tpm.file}
+                  ''}
+                  INITRD_TPM_PCRES=${concatStringsSep "," (map toString initrdCheck.tpm.pcrs)}
+                  INITRD_TPM_PCR_BANK=${initrdCheck.tpm.bank}
+                ''}
               ''}
 
               ${optionalString (eventsFile != null) ''
@@ -816,6 +823,24 @@ in
         attempt is silently skipped forever ("file not readable"). Set initrdCheck.dir
         to the directory checksum snapshots should be cached under (a per-hostname
         subdirectory is created automatically).
+      '';
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion =
+        !(
+          instance.initrdCheck.enable
+          && instance.initrdCheck.tpm.enable
+          && instance.initrdCheck.tpm.file == null
+          && instance.initrdCheck.dir == null
+        );
+      message = ''
+        services.luks-ssh-unlocker.instances.${name} sets initrdCheck.tpm.enable
+        without initrdCheck.tpm.file or initrdCheck.dir. The PCR baseline is
+        collected from the booted host when the checksum baseline is fetched,
+        which needs INITRD_CHECKSUM_DIR (via initrdCheck.dir); without either,
+        the gate fails closed forever ("PCR baseline is not readable"). Set
+        initrdCheck.dir, or initrdCheck.tpm.file to a baseline you manage
+        yourself.
       '';
     }) cfg.instances)
     ++ (mapAttrsToList (name: instance: {
@@ -1321,6 +1346,61 @@ in
                       signed baseline actually exists) and a fresh baseline has been
                       fetched into `dir`.
                     '';
+                  };
+                  tpm = mkOption {
+                    type = types.submodule {
+                      options = {
+                        enable = mkEnableOption ''
+                          measured-boot gate: refuse to unlock unless the target's
+                          TPM PCRs match the baseline collected from the booted
+                          host (INITRD_TPM_PCR_FILE). The baseline is written to
+                          `''${dir}/''${hostname}/initrd-checksum/pcrs` when the
+                          checksum baseline is fetched, stamped with the checksum
+                          baseline it was collected with. Needs a TPM and a
+                          measured boot (Lanzaboote / Secure Boot makes the
+                          firmware PCRs meaningful); this is a PCR value check,
+                          not a TPM quote. Enable only once a baseline has
+                          been collected for the current generation
+                        '';
+                        file = mkOption {
+                          type = nullPathOrStr;
+                          default = null;
+                          description = ''
+                            PCR baseline file (INITRD_TPM_PCR_FILE). Defaults to
+                            `''${dir}/''${hostname}/initrd-checksum/pcrs`, where
+                            the fetch writes it, so this does not need to be set
+                            when `dir` is used.
+                          '';
+                        };
+                        pcrs = mkOption {
+                          type = types.listOf (types.ints.between 0 23);
+                          default = [
+                            2
+                            4
+                            7
+                          ];
+                          description = ''
+                            PCR indices to check (INITRD_TPM_PCRES). 2 is the
+                            firmware, 4 the boot device and 7 the Secure Boot
+                            state; the kernel and its command line are measured
+                            into 8-12, so add those only when the kernel is
+                            stable enough across generations.
+                          '';
+                        };
+                        bank = mkOption {
+                          type = types.enum [
+                            "sha1"
+                            "sha256"
+                            "sha384"
+                            "sha512"
+                          ];
+                          default = "sha256";
+                          description = "Algorithm bank of the PCRs (INITRD_TPM_PCR_BANK).";
+                        };
+                      };
+                    };
+                    default = { };
+                    description = "Measured-boot (TPM PCR) validation settings.";
                   };
                 };
               };

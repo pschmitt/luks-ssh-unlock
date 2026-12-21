@@ -28,6 +28,11 @@ options and the container interface are compatible.
   baseline and let reboot workflows verify collection before proceeding.
 - Restricted receiver accounts can be configured to reject baseline submissions
   while answering baseline status checks.
+- Optional measured-boot gate: `initrdCheck.tpm` (or `INITRD_TPM_PCR_FILE`)
+  refuses to unlock unless the target's TPM PCRs match a baseline collected
+  from the booted host, stamped with the checksum baseline it was collected
+  with. The measurer reads the PCRs from sysfs, so no `tpm2-tools` is needed;
+  a TPM quote is not verified. Off by default.
 
 - Holds: `luks-ssh-unlock hold TARGET [--reason TEXT] [--by WHO]`, `release
   TARGET` and `holds [--json]` stop the passphrase from being sent to a target

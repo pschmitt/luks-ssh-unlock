@@ -12,6 +12,7 @@ use crate::log::Level;
 use crate::notify::Event;
 use crate::probe::InitrdProbe;
 use crate::process::is_timeout;
+use crate::tpm::TpmResult;
 
 /// What a check found. Repeated states are logged once, so a host that stays
 /// up (or down) does not fill the journal.
@@ -30,6 +31,8 @@ pub enum State {
     Initrd,
     /// The initrd does not match its baseline; not unlocking.
     ChecksumFailed,
+    /// The TPM PCRs do not match their baseline; not unlocking.
+    TpmFailed,
     /// Sending the passphrase failed.
     UnlockFailed,
     /// The passphrase was accepted.
@@ -78,6 +81,7 @@ impl Ctx {
 
         if self.healthcheck()? {
             self.fetch_initrd_checksum()?;
+            self.fetch_tpm_pcrs()?;
             self.transition(
                 State::Booted,
                 Level::Info,
@@ -126,7 +130,7 @@ impl Ctx {
         // keeps failing is reported once, not on every check.
         if !matches!(
             self.state,
-            Some(State::UnlockFailed | State::ChecksumFailed)
+            Some(State::UnlockFailed | State::ChecksumFailed | State::TpmFailed)
         ) {
             self.transition(
                 State::Initrd,
@@ -149,7 +153,7 @@ impl Ctx {
 
         if self.force {
             self.log.warn(format!(
-                "Forced unlock: skipping the initrd checksum/signature and SSH host-key checks for {host} (client-key authentication still applies)"
+                "Forced unlock: skipping the initrd checksum/signature, TPM PCR and SSH host-key checks for {host} (client-key authentication still applies)"
             ));
         } else if let ChecksumResult::Failed(reason) = self.check_initrd_checksum()? {
             let msg = format!("Not unlocking {host}: {reason}.{}", self.retry_hint());
@@ -160,6 +164,10 @@ impl Ctx {
                 &msg,
             );
             return Ok(State::ChecksumFailed);
+        } else if let TpmResult::Failed(reason) = self.check_tpm_pcrs()? {
+            let msg = format!("Not unlocking {host}: {reason}.{}", self.retry_hint());
+            self.transition(State::TpmFailed, Level::Warning, Some(Event::Warning), &msg);
+            return Ok(State::TpmFailed);
         }
 
         self.log.info(format!(

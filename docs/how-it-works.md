@@ -21,7 +21,12 @@ next one starts after `SLEEP_INTERVAL`.
    compare the running initrd with the baseline using the `initrd-checksum`
    helper. A missing baseline, a bad signature or a difference refuses the
    unlock.
-5. **Unlock.** Send the passphrase with the configured method.
+5. **Measured boot.** With a TPM PCR baseline (`INITRD_TPM_PCR_FILE`), read
+   the running PCRs through the same uploaded measurer and compare them with
+   the baseline collected from the booted host. A missing, stale or
+   differing baseline refuses the unlock. See
+   [measured boot](#measured-boot-tpm-pcrs).
+6. **Unlock.** Send the passphrase with the configured method.
 
 With `--ipv4` or `--ipv6`, the target is resolved once per check (through the
 jumphost, if there is one) and SSH connects to that address while verifying
@@ -75,6 +80,33 @@ clean initrd, for example by running it against a pristine copy. The kernel
 and its command line are not measured either. The check makes tampering with
 the initrd's files visible; it is not an attestation. Measured boot with a
 TPM is the tool for that.
+
+## Measured boot (TPM PCRs)
+
+With `initrdCheck.tpm.enable` (or `INITRD_TPM_PCR_FILE`), the unlock also
+requires the target's TPM PCRs to match a baseline. The PCRs are measured
+by firmware and kernel while booting, so they cover the boot chain, the
+kernel and its command line — what the file checksum cannot see. With
+[Lanzaboote](https://github.com/nix-community/lanzaboote) and Secure Boot,
+PCR 7 (Secure Boot state) and PCR 2 (firmware) change when the boot chain
+is tampered with; PCR 4 covers the boot device.
+
+The PCRs can only be read after a real boot, so the baseline is collected
+from the booted host: every successful healthcheck fetches it (through the
+same SSH transport, with the same uploaded measurer, reading
+`/sys/kernel/security/tpm0/pcr-*`) into
+`<dir>/<hostname>/initrd-checksum/pcrs`, stamped with the SHA-256 of the
+checksum baseline it was collected with. The gate refuses an unlock when
+the stamp does not match the current checksum baseline, so a PCR baseline
+from an older generation cannot legitimise a new initrd. The default PCRs
+are 2, 4 and 7 in the `sha256` bank; PCRs 8–12 (kernel and command line)
+change with every generation, so they only help if the kernel is pinned.
+
+This is a PCR *value* check, not attestation: nothing proves the values
+came from this machine's TPM rather than its sysfs, so a target whose
+kernel was replaced can still lie about them — the same limitation as the
+file checksum, one layer earlier. A TPM quote, verified against the TPM's
+endorsement key, is the tool that closes that hole.
 
 ## What is logged and sent
 

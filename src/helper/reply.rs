@@ -27,6 +27,8 @@ pub enum Observed {
     Initrd,
     /// In the initrd, but it does not match its baseline.
     ChecksumFailed,
+    /// In the initrd, but its TPM PCRs do not match their baseline.
+    TpmFailed,
     /// Unlock was attempted and did not succeed.
     UnlockFailed,
     Unlocked,

@@ -9,12 +9,14 @@
 mod cpio;
 mod decompress;
 mod live;
+mod pcrs;
 mod report;
 mod vfs;
 
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -24,6 +26,7 @@ const USAGE: &str = "\
 Usage: initrd-measure [--format 1|2] live-root [--root DIR]
        initrd-measure [--format 1|2] image [PATH]
        initrd-measure [--format 1|2] auto [PATH]
+       initrd-measure pcrs [--dir DIR] [--bank BANK] INDEX...
        initrd-measure --version
 
   live-root  Hash the running system's / (needs root), or DIR.
@@ -31,6 +34,10 @@ Usage: initrd-measure [--format 1|2] live-root [--root DIR]
              /run/current-system/initrd, else /run/booted-system/initrd).
   auto       live-root inside an initrd (/etc/initrd-release exists),
              image otherwise.
+  pcrs       Print the TPM PCR values of INDEX (0-23) from DIR (default
+             /sys/kernel/security/tpm0), one `PCR <index> <bank> <hex>`
+             line each. BANK is sha1, sha256, sha384 or sha512
+             (default: sha256).
 
   --format 1 Regular files only, paths verbatim (the original format).
   --format 2 Also symlinks and mount points, with escaped paths (default).
@@ -75,6 +82,11 @@ enum Mode {
     LiveRoot(Option<PathBuf>),
     Image(Option<PathBuf>),
     Auto(Option<PathBuf>),
+    Pcrs {
+        dir: PathBuf,
+        bank: String,
+        indices: Vec<u32>,
+    },
     Version,
 }
 
@@ -85,6 +97,9 @@ fn parse(args: Vec<OsString>) -> Result<(Format, Mode)> {
     let mut mode = None;
     let mut path = None;
     let mut root = None;
+    let mut dir = None;
+    let mut bank = None;
+    let mut indices = Vec::new();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--format") => {
@@ -100,12 +115,37 @@ fn parse(args: Vec<OsString>) -> Result<(Format, Mode)> {
                         .ok_or_else(|| usage("--root takes a directory"))?,
                 ));
             }
+            Some("--dir") => {
+                dir = Some(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| usage("--dir takes a directory"))?,
+                ));
+            }
+            Some("--bank") => {
+                bank = Some(
+                    args.next()
+                        .and_then(|v| v.into_string().ok())
+                        .ok_or_else(|| usage("--bank takes a bank name"))?,
+                );
+            }
             Some("--version" | "-V") => return Ok((format, Mode::Version)),
             Some("--help" | "-h") => return Err(usage("")),
-            Some(m @ ("live-root" | "image" | "auto")) if mode.is_none() => {
+            Some(m @ ("live-root" | "image" | "auto" | "pcrs")) if mode.is_none() => {
                 mode = Some(m.to_string());
             }
             Some(s) if s.starts_with('-') => return Err(usage(&format!("unknown option {s}"))),
+            Some(s) if mode.as_deref() == Some("pcrs") => {
+                let index: u32 = s
+                    .parse()
+                    .map_err(|_| usage(&format!("PCR index {s:?} is not a number")))?;
+                if index > pcrs::MAX_PCR {
+                    return Err(usage(&format!(
+                        "PCR index {index} is out of range (0-{})",
+                        pcrs::MAX_PCR
+                    )));
+                }
+                indices.push(index);
+            }
             _ if mode.is_some() && path.is_none() => path = Some(PathBuf::from(arg)),
             _ => {
                 return Err(usage(&format!(
@@ -119,9 +159,14 @@ fn parse(args: Vec<OsString>) -> Result<(Format, Mode)> {
         Some("live-root") if path.is_none() => Mode::LiveRoot(root),
         Some("image") if root.is_none() => Mode::Image(path),
         Some("auto") if root.is_none() => Mode::Auto(path),
+        Some("pcrs") if root.is_none() && path.is_none() && !indices.is_empty() => Mode::Pcrs {
+            dir: dir.unwrap_or_else(|| PathBuf::from(pcrs::DEFAULT_DIR)),
+            bank: bank.unwrap_or_else(|| "sha256".into()),
+            indices,
+        },
         Some(_) => {
             return Err(usage(
-                "--root goes with live-root, a PATH with image or auto",
+                "--root goes with live-root, a PATH with image or auto, PCR indices with pcrs",
             ));
         }
         None => return Err(usage("missing mode")),
@@ -191,6 +236,15 @@ fn run(args: Vec<OsString>) -> Result<()> {
                 measure_image(&image_path(path))?
             }
         }
+        Mode::Pcrs { dir, bank, indices } => {
+            let values = pcrs::read(&dir, &indices, &bank)?;
+            let text = pcrs::render(&values, &bank);
+            io::stdout()
+                .lock()
+                .write_all(text.as_bytes())
+                .map_err(|e| Error::io("cannot write the PCR values", e))?;
+            return Ok(());
+        }
     };
     report::write(entries, format, &mut io::stdout().lock())
         .map_err(|e| Error::io("cannot write the measurement", e))
@@ -244,6 +298,42 @@ mod tests {
             &["image", "--root", "/r"],
             &[],
             &["--bogus", "auto"],
+        ] {
+            assert!(matches!(parse(args(bad)), Err(Error::Usage(_))), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_pcrs() {
+        assert_eq!(
+            parse(args(&["pcrs", "2", "4", "7"])).unwrap(),
+            (
+                Format::V2,
+                Mode::Pcrs {
+                    dir: pcrs::DEFAULT_DIR.into(),
+                    bank: "sha256".into(),
+                    indices: vec![2, 4, 7],
+                }
+            )
+        );
+        assert_eq!(
+            parse(args(&["pcrs", "--dir", "/tpm", "--bank", "sha1", "0"])).unwrap(),
+            (
+                Format::V2,
+                Mode::Pcrs {
+                    dir: "/tpm".into(),
+                    bank: "sha1".into(),
+                    indices: vec![0],
+                }
+            )
+        );
+        for bad in [
+            &["pcrs"][..],
+            &["pcrs", "24"],
+            &["pcrs", "-1"],
+            &["pcrs", "x"],
+            &["pcrs", "--root", "/r", "2"],
+            &["pcrs", "2", "/path"],
         ] {
             assert!(matches!(parse(args(bad)), Err(Error::Usage(_))), "{bad:?}");
         }
