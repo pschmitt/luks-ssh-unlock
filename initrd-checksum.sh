@@ -15,10 +15,11 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [ACTION] [OPTIONS]
   or:  $(basename "$0") diff FILE1 FILE2
-Hash initrd contents locally or over SSH, or diff two checksum files.
+Hash initrd contents locally or over SSH, read TPM PCRs, or diff two checksum files.
 
 Actions:
   checksum                Detect and hash initrd or live root (default action).
+  pcrs                    Print TPM PCR values (needs --pcr, repeatable).
   diff FILE1 FILE2        Unified diff of two existing checksum files (sorted).
 
 Mandatory arguments to long options are mandatory for short options too.
@@ -41,8 +42,17 @@ Options (checksum):
                           e.g. a ProxyCommand to reach the host via a jumphost.
   -h, --help              Show this help and exit.
 
+Options (pcrs):
+  --pcr INDEX             PCR index to read (0-23, repeatable).
+      --bank BANK         Algorithm bank: sha1, sha256, sha384 or sha512 (default: sha256).
+      --pcr-dir DIR       sysfs directory of the PCRs (default: /sys/kernel/security/tpm0).
+  -H, --host HOST, -l, --ssh-user USER, -i, --identity FILE,
+      --known-hosts-file FILE, --insecure-ssh, -o, --ssh-option OPT and
+      --debug as above; --quiet suppresses routine info logs only.
+
 Output:
   SHA256_HASH  /absolute/path  (for checksum)
+  PCR INDEX BANK HEX           (for pcrs)
   unified diff                 (for diff)
 
 Notes:
@@ -244,8 +254,8 @@ sh_quote() {
   printf "'%s'" "${1//\'/\'\\\'\'}"
 }
 
-# The measurer's arguments, in MEASURE_ARGS: auto-detect (the live root
-# inside an initrd, else the image), or always the image.
+# The measurer's arguments for a checksum, in MEASURE_ARGS: auto-detect
+# (the live root inside an initrd, else the image), or always the image.
 measure_args() {
   local format=$1 initrd_mode=$2 initrd_path=$3
 
@@ -262,6 +272,19 @@ measure_args() {
   fi
 }
 
+# The measurer's arguments for PCRs, in MEASURE_ARGS.
+pcr_args() {
+  local bank=$1 dir=$2
+  shift 2
+
+  MEASURE_ARGS=(pcrs --bank "$bank")
+  if [[ -n "$dir" ]]
+  then
+    MEASURE_ARGS+=(--dir "$dir")
+  fi
+  MEASURE_ARGS+=("$@")
+}
+
 measure_local() {
   local format=$1 initrd_mode=$2 initrd_path=$3 bin=""
 
@@ -271,8 +294,12 @@ measure_local() {
   "$bin" "${MEASURE_ARGS[@]}"
 }
 
-measure_remote() {
-  local host=$1 ssh_user=$2 format=$3 initrd_mode=$4 initrd_path=$5
+# Run the measurer with MEASURE_ARGS on the target of a remote check: one
+# connection, stdin is the binary, written to a private directory (in /run,
+# else a mktemp one for an unprivileged user), run and removed. Plain POSIX
+# sh: the target's shell may be busybox ash.
+measure_remote_args() {
+  local host=$1 ssh_user=$2
   local arch="" bin="" args="" arg="" remote_cmd=""
 
   if ! arch=$(ssh "${SSH_OPTS[@]}" -l "$ssh_user" "$host" -- uname -m)
@@ -283,15 +310,11 @@ measure_remote() {
   bin=$(measure_bin "$arch") || return 1
   log_info "remote arch detected: $arch"
 
-  measure_args "$format" "$initrd_mode" "$initrd_path"
   for arg in "${MEASURE_ARGS[@]}"
   do
     args+=" $(sh_quote "$arg")"
   done
 
-  # One connection: stdin is the binary, written to a private directory
-  # (in /run, else a mktemp one for an unprivileged user), run and removed.
-  # Plain POSIX sh: the target's shell may be busybox ash.
   remote_cmd="umask 077"
   remote_cmd+=" && d=/run/initrd-measure.\$\$"
   remote_cmd+=" && { mkdir \"\$d\" 2>/dev/null || d=\$(mktemp -d) || exit 97; }"
@@ -300,8 +323,15 @@ measure_remote() {
   remote_cmd+=" && chmod 700 \"\$d/initrd-measure\""
   remote_cmd+=" && \"\$d/initrd-measure\"${args}"
 
-  log_info "remote host=$host user=$ssh_user mode=${MEASURE_ARGS[2]} format=$format measurer=$bin"
+  log_info "remote host=$host user=$ssh_user mode=${MEASURE_ARGS[0]} measurer=$bin"
   ssh "${SSH_OPTS[@]}" -l "$ssh_user" "$host" -- "$remote_cmd" < "$bin"
+}
+
+measure_remote() {
+  local host=$1 ssh_user=$2 format=$3 initrd_mode=$4 initrd_path=$5
+
+  measure_args "$format" "$initrd_mode" "$initrd_path"
+  measure_remote_args "$host" "$ssh_user"
 }
 
 diff_hashes() {
@@ -369,12 +399,43 @@ run_checksum() {
   fi
 }
 
+run_pcrs() {
+  local host=$1 ssh_user=$2 bank=$3 dir=$4
+  shift 4
+  local bin=""
+
+  if [[ $# -eq 0 ]]
+  then
+    log_err "pcrs needs at least one --pcr INDEX"
+    return 2
+  fi
+  case "$bank" in
+    sha1|sha256|sha384|sha512)
+      :
+    ;;
+    *)
+      log_err "--bank takes sha1, sha256, sha384 or sha512"
+      return 2
+    ;;
+  esac
+  pcr_args "$bank" "$dir" "$@"
+  if [[ -n "$host" ]]
+  then
+    measure_remote_args "$host" "$ssh_user"
+  else
+    bin=$(measure_bin "$(uname -m)") || return 1
+    log_info "local mode=pcrs bank=$bank measurer=$bin"
+    "$bin" "${MEASURE_ARGS[@]}"
+  fi
+}
+
 main() {
   setup_colors
 
   local action="" host="" initrd_mode="" initrd_path=""
   local diff_file1="" diff_file2="" checksum_diff="" quiet=""
   local known_hosts_file="" identity_file="" ssh_user="root" format=""
+  local pcr_bank="sha256" pcr_dir="" pcrs=()
   DEBUG="${DEBUG:-}"
   LOG_QUIET="${LOG_QUIET:-}"
 
@@ -529,6 +590,45 @@ main() {
         SSH_EXTRA_OPTS+=(-o "${1#--ssh-option=}")
         shift
       ;;
+      --pcr)
+        if [[ $# -lt 2 ]]
+        then
+          log_err "missing argument for $1"
+          exit 2
+        fi
+        pcrs+=("$2")
+        shift 2
+      ;;
+      --pcr=*)
+        pcrs+=("${1#--pcr=}")
+        shift
+      ;;
+      --bank)
+        if [[ $# -lt 2 ]]
+        then
+          log_err "missing argument for $1"
+          exit 2
+        fi
+        pcr_bank=$2
+        shift 2
+      ;;
+      --bank=*)
+        pcr_bank=${1#--bank=}
+        shift
+      ;;
+      --pcr-dir)
+        if [[ $# -lt 2 ]]
+        then
+          log_err "missing argument for $1"
+          exit 2
+        fi
+        pcr_dir=$2
+        shift 2
+      ;;
+      --pcr-dir=*)
+        pcr_dir=${1#--pcr-dir=}
+        shift
+      ;;
       --known-hosts-file=*)
         known_hosts_file=${1#--known-hosts-file=}
         SSH_KNOWN_HOSTS_FILE=$known_hosts_file
@@ -577,6 +677,15 @@ main() {
       fi
 
       run_checksum "$host" "$initrd_path" "$initrd_mode" "$ssh_user" "$checksum_diff" "$quiet" "$format"
+    ;;
+    pcrs)
+      if [[ -n "$host" && "$host" == *@* ]]
+      then
+        log_err "use --ssh-user/--ssh-username/-l instead of embedding '@' in --host"
+        exit 2
+      fi
+
+      run_pcrs "$host" "$ssh_user" "$pcr_bank" "$pcr_dir" "${pcrs[@]}"
     ;;
     diff)
       if [[ -z "$diff_file1" || -z "$diff_file2" ]]

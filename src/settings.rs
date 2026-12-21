@@ -233,6 +233,33 @@ pub struct GlobalOpts {
     #[arg(long, global = true, help_heading = "Initrd validation")]
     pub require_signature: bool,
 
+    /// Expected TPM PCR baseline; the unlock is refused if the running PCRs differ [env: INITRD_TPM_PCR_FILE]
+    #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        help_heading = "Initrd validation"
+    )]
+    pub tpm_pcr_file: Option<String>,
+
+    /// TPM PCR indices to check, comma-separated [env: INITRD_TPM_PCRES]
+    #[arg(
+        long,
+        global = true,
+        value_name = "LIST",
+        help_heading = "Initrd validation"
+    )]
+    pub tpm_pcrs: Option<String>,
+
+    /// TPM PCR algorithm bank [env: INITRD_TPM_PCR_BANK]
+    #[arg(
+        long,
+        global = true,
+        value_name = "BANK",
+        help_heading = "Initrd validation"
+    )]
+    pub tpm_pcr_bank: Option<String>,
+
     /// TCP port that is only open once the target has booted [env: HEALTHCHECK_PORT]
     #[arg(long, global = true, value_name = "PORT", help_heading = "Healthcheck")]
     pub healthcheck_port: Option<String>,
@@ -409,6 +436,14 @@ pub struct InitrdCheck {
     /// The static measurers initrd-checksum uploads (initrd-measure-ARCH).
     pub measure_dir: Option<String>,
     pub require_signature: bool,
+    /// Expected TPM PCR baseline: `PCR <index> <bank> <hex>` lines plus a
+    /// `# checksum <hex>` stamp binding it to the checksum baseline it was
+    /// collected with. `None` disables the measured-boot gate.
+    pub tpm_pcr_file: Option<PathBuf>,
+    /// PCR indices checked, in the order given.
+    pub tpm_pcrs: Vec<u32>,
+    /// Algorithm bank of the PCR baseline.
+    pub tpm_pcr_bank: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -471,6 +506,35 @@ pub fn truthy(value: &str) -> bool {
 
 fn readable(path: &Path) -> bool {
     fs::File::open(path).is_ok()
+}
+
+/// The TPM PCR indices to check, from a comma-separated list. `None` means
+/// the default: PCRs 2 (firmware), 4 (boot device) and 7 (Secure Boot
+/// state). Empty entries and duplicates are dropped, order is kept.
+fn parse_pcr_list(value: Option<&str>) -> Result<Vec<u32>> {
+    let Some(value) = value else {
+        return Ok(vec![2, 4, 7]);
+    };
+    let mut indices = Vec::new();
+    for part in value.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let index: u32 = part
+            .parse()
+            .with_context(|| format!("INITRD_TPM_PCRES: {part:?} is not a PCR index"))?;
+        if index > 23 {
+            bail!("INITRD_TPM_PCRES: PCR {index} is out of range (0-23)");
+        }
+        if !indices.contains(&index) {
+            indices.push(index);
+        }
+    }
+    if indices.is_empty() {
+        bail!("INITRD_TPM_PCRES: no PCR indices given");
+    }
+    Ok(indices)
 }
 
 /// The initrd-checksum helper shipped next to this binary, else from PATH.
@@ -663,6 +727,10 @@ impl Settings {
                     opts.require_signature,
                     "INITRD_CHECKSUM_REQUIRE_SIGNATURE",
                 ),
+                tpm_pcr_file: val(&opts.tpm_pcr_file, "INITRD_TPM_PCR_FILE").map(PathBuf::from),
+                tpm_pcrs: parse_pcr_list(val(&opts.tpm_pcrs, "INITRD_TPM_PCRES").as_deref())?,
+                tpm_pcr_bank: val(&opts.tpm_pcr_bank, "INITRD_TPM_PCR_BANK")
+                    .unwrap_or_else(|| "sha256".into()),
             },
             notify: Notifications {
                 events_file: val(&opts.events_file, "EVENTS_FILE").map(PathBuf::from),
@@ -865,5 +933,32 @@ mod tests {
     fn dev_null_checksum_dir_is_disabled() {
         let s = resolve(&[("SSH_HOSTNAME", "h"), ("INITRD_CHECKSUM_DIR", "/dev/null")]).unwrap();
         assert!(s.initrd.dir.is_none());
+    }
+
+    #[test]
+    fn tpm_pcrs_default_and_parsed() {
+        let s = resolve(&[("SSH_HOSTNAME", "h")]).unwrap();
+        assert_eq!(s.initrd.tpm_pcrs, vec![2, 4, 7]);
+        assert_eq!(s.initrd.tpm_pcr_bank, "sha256");
+        assert!(s.initrd.tpm_pcr_file.is_none());
+        let s = resolve(&[
+            ("SSH_HOSTNAME", "h"),
+            ("INITRD_TPM_PCRES", "7, 4,7,2"),
+            ("INITRD_TPM_PCR_BANK", "sha1"),
+            ("INITRD_TPM_PCR_FILE", "/var/lib/pcrs"),
+        ])
+        .unwrap();
+        assert_eq!(s.initrd.tpm_pcrs, vec![7, 4, 2]);
+        assert_eq!(s.initrd.tpm_pcr_bank, "sha1");
+        assert_eq!(
+            s.initrd.tpm_pcr_file.as_deref(),
+            Some(Path::new("/var/lib/pcrs"))
+        );
+        for bad in ["24", "x", ","] {
+            assert!(
+                resolve(&[("SSH_HOSTNAME", "h"), ("INITRD_TPM_PCRES", bad)]).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 }

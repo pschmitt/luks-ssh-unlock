@@ -147,6 +147,14 @@ impl SystemBackend {
         s.once = true;
         s.debug = false;
         s.notify = Notifications::default();
+        // The default PCR baseline lives with the fetched checksum baseline,
+        // so resolve it before the fetch directory is dropped below.
+        if s.initrd.tpm_pcr_file.is_none()
+            && let Some(dir) = &s.initrd.dir
+        {
+            s.initrd.tpm_pcr_file =
+                Some(dir.join(&s.hostname).join("initrd-checksum").join("pcrs"));
+        }
         s.initrd.dir = None;
         s.initrd.script = script.clone().unwrap_or_default();
         s.tmpdir = self.scratch.clone();
@@ -277,6 +285,13 @@ impl SystemBackend {
         }
 
         // A forced unlock runs neither the check nor anything it needs.
+        if !force && let Some(pcr_baseline) = &s.initrd.tpm_pcr_file {
+            refuse(
+                "INITRD_TPM_PCR_FILE",
+                pcr_baseline,
+                v.optional_file(pcr_baseline).map(drop),
+            )?;
+        }
         if !force && let Some(baseline) = &s.initrd.file {
             refuse(
                 "INITRD_CHECKSUM_FILE",
@@ -342,7 +357,15 @@ impl Backend for SystemBackend {
         let Prepared { mut ctx, _copy } = self.prepare(config, Mode::Run, force, true)?;
         let baseline = ctx.s.initrd.file.is_some();
         let pinned = ctx.s.has_initrd_host_keys();
-        if !force && !(baseline && pinned) {
+        // A configured PCR gate makes the unlock unverified without it too:
+        // a baseline that is missing or unreadable must not be skipped.
+        let tpm_ok = ctx
+            .s
+            .initrd
+            .tpm_pcr_file
+            .as_ref()
+            .is_none_or(|p| p.is_file());
+        if !force && !(baseline && pinned && tpm_ok) {
             return Err(Failure::Unverified);
         }
         ctx.load_passphrase().map_err(|_| Failure::Passphrase)?;
@@ -441,6 +464,7 @@ fn observed(state: State) -> Observed {
         State::InitrdSshFailed => Observed::SshFailed,
         State::Initrd => Observed::Initrd,
         State::ChecksumFailed => Observed::ChecksumFailed,
+        State::TpmFailed => Observed::TpmFailed,
         State::UnlockFailed => Observed::UnlockFailed,
         State::Unlocked => Observed::Unlocked,
         State::Held => Observed::Held,
@@ -466,7 +490,7 @@ fn from_report(state: &TargetState, unlockable: bool, baseline: bool) -> (Observ
 fn unlock_integrity(state: State, forced: bool, baseline: bool) -> Integrity {
     match state {
         _ if forced => Integrity::NotApplicable,
-        State::ChecksumFailed => Integrity::Failed,
+        State::ChecksumFailed | State::TpmFailed => Integrity::Failed,
         State::Initrd | State::UnlockFailed | State::Unlocked if baseline => Integrity::Verified,
         State::Initrd | State::UnlockFailed | State::Unlocked => Integrity::NotConfigured,
         State::Booted
@@ -725,6 +749,10 @@ mod tests {
             Integrity::Failed
         );
         assert_eq!(
+            unlock_integrity(State::TpmFailed, false, true),
+            Integrity::Failed
+        );
+        assert_eq!(
             unlock_integrity(State::NotInitrd, false, true),
             Integrity::NotApplicable
         );
@@ -751,6 +779,7 @@ mod tests {
             (State::InitrdSshFailed, Observed::SshFailed),
             (State::Initrd, Observed::Initrd),
             (State::ChecksumFailed, Observed::ChecksumFailed),
+            (State::TpmFailed, Observed::TpmFailed),
             (State::UnlockFailed, Observed::UnlockFailed),
             (State::Unlocked, Observed::Unlocked),
         ] {

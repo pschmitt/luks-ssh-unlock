@@ -133,5 +133,13 @@ bumps reuse them from the cache.
 - `initrdCheck.requireSignature` refuses unsigned baselines; enable it once
   every target has a signed one, and set `initrdCheck.dir` so baselines are
   fetched.
+- `initrdCheck.tpm.enable` adds a measured-boot gate: the target's TPM PCRs
+  must match a baseline collected from the booted host (written to
+  `${dir}/${hostname}/initrd-checksum/pcrs`, stamped with the checksum
+  baseline it was collected with). Needs a TPM and a measured boot;
+  Lanzaboote / Secure Boot makes the firmware PCRs meaningful. The default
+  PCRs are 2, 4 and 7 in the `sha256` bank. Enable it only after the
+  baseline has been collected for the current generation, and keep
+  `initrdCheck.dir` set so it is refreshed on every healthcheck.
 
 `nix/module.nix` documents every option.

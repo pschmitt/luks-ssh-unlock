@@ -64,6 +64,9 @@ The jumphost's host key is checked against both known_hosts sets.
 | `INITRD_CHECKSUM_MEASURE_DIR` | | the packaged measurers | Directory of the static `initrd-measure-ARCH` binaries uploaded to the target. |
 | `PARANOID` | `--paranoid` | | No effect; kept for old configurations. The measurer is always uploaded. |
 | `INITRD_CHECKSUM_REQUIRE_SIGNATURE` | `--require-signature` | off | Refuse unless the baseline has a valid signature. |
+| `INITRD_TPM_PCR_FILE` | `--tpm-pcr-file` | | TPM PCR baseline; the unlock is refused if the running PCRs differ. Defaults to `<INITRD_CHECKSUM_DIR>/<host>/initrd-checksum/pcrs`, collected from the booted host. |
+| `INITRD_TPM_PCRES` | `--tpm-pcrs` | `2,4,7` | PCR indices to check, comma-separated. |
+| `INITRD_TPM_PCR_BANK` | `--tpm-pcr-bank` | `sha256` | PCR algorithm bank. |
 
 ## Healthcheck
 

@@ -16,6 +16,7 @@ mod process;
 mod settings;
 mod status;
 mod timestamp;
+mod tpm;
 mod tui;
 mod unlock;
 
