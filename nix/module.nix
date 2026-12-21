@@ -1382,10 +1382,12 @@ in
                             same from boot to boot belong here: 7 (Secure Boot state
                             and the keys that verified the boot chain) and, if you
                             accept a refused unlock after every firmware update or
-                            setting change, 0-3. PCR 4 measures every EFI binary
-                            loaded, and 8-9 the kernel, initrd and command line:
-                            with Lanzaboote or systemd-boot they change with every
-                            generation, so each reboot into a new one is refused.
+                            setting change, 0-3. With Secure Boot off, PCR 7 does
+                            not cover the boot loader or kernel. PCR 4 measures the
+                            boot loader and kernel (with Lanzaboote, every
+                            generation's stub) and 9 the initrd and command line:
+                            they change with kernel updates or every generation, so
+                            the reboot after one is refused.
                             10, 11 and 15 are extended after the initrd and are
                             rejected.
                           '';

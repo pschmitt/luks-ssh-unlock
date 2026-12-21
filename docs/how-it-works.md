@@ -102,12 +102,18 @@ are refused. The target needs a TPM 2.0, its kernel driver (`tpm_crb` or
 Only PCRs that stay the same from one boot to the next work:
 
 - **7** (Secure Boot state and the keys that verified the boot chain), the
-  default.
+  default. With Secure Boot off, it only records that Secure Boot is off:
+  a replaced boot loader or kernel leaves it unchanged, so the gate then
+  only notices Secure Boot being turned on or its keys changing. Enable
+  Secure Boot (Lanzaboote) for PCR 7 to mean something.
 - **0-3** (firmware code, settings, option ROMs): they change with a
   firmware update or a changed setting, and the next unlock is refused.
-- **4, 8, 9** (boot loader, kernel, initrd, command line): with Lanzaboote
-  or systemd-boot they change with every generation, so every reboot into
-  a new one is refused. Use them only with a pinned boot chain.
+- **4, 8, 9** (boot loader, kernel, initrd, command line): with plain
+  systemd-boot, PCR 4 changes with every kernel or boot loader update and
+  PCR 9 (initrd, command line) with every generation; with Lanzaboote, the
+  stub carries the initrd's hash, so PCR 4 changes with every generation
+  too. A reboot after such a change is refused. Use them only with a
+  pinned boot chain.
 - **10, 11, 15-23** are extended after the initrd (IMA, systemd's boot
   phases, the machine ID), so the booted host's values never match the
   initrd's. They are rejected.
