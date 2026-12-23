@@ -570,12 +570,14 @@ fn pcr_bank(value: Option<String>) -> Result<String> {
 
 /// The PCR baseline of the gate, and whether it is fetched: an explicit
 /// file is used as is; `INITRD_TPM_ENABLE` alone means the one collected
-/// into `<dir>/<host>/initrd-checksum/pcrs`.
+/// into `<dir>/<host>/pcrs`. Collecting needs the regular host keys pinned:
+/// a baseline from an unverified host is worth nothing.
 fn tpm_baseline(
     enable: bool,
     file: Option<String>,
     dir: Option<&Path>,
     hostname: &str,
+    host_keys_pinned: bool,
 ) -> Result<(Option<PathBuf>, bool)> {
     if let Some(file) = file {
         return Ok((Some(PathBuf::from(file)), false));
@@ -588,12 +590,19 @@ fn tpm_baseline(
             "INITRD_TPM_ENABLE needs INITRD_CHECKSUM_DIR, where the PCR baseline is collected, or INITRD_TPM_PCR_FILE"
         );
     };
+    if !host_keys_pinned {
+        bail!(
+            "INITRD_TPM_ENABLE needs SSH_KNOWN_HOSTS or SSH_KNOWN_HOSTS_FILE: the PCR baseline is only collected from a booted host whose key is verified"
+        );
+    }
     Ok((Some(tpm_pcr_path(dir, hostname)), true))
 }
 
-/// Where the PCR baseline of a fetched host is kept.
+/// Where the PCR baseline of a fetched host is kept: next to, not in, the
+/// `initrd-checksum` directory, which is copied from the target and may belong
+/// to the account it pushes to.
 pub fn tpm_pcr_path(dir: &Path, hostname: &str) -> PathBuf {
-    dir.join(hostname).join("initrd-checksum").join("pcrs")
+    dir.join(hostname).join("pcrs")
 }
 
 /// The initrd-checksum helper shipped next to this binary, else from PATH.
@@ -736,6 +745,8 @@ impl Settings {
             val(&opts.tpm_pcr_file, "INITRD_TPM_PCR_FILE"),
             checksum_dir.as_deref(),
             &hostname,
+            val(&opts.ssh_known_hosts, "SSH_KNOWN_HOSTS").is_some()
+                || val(&opts.ssh_known_hosts_file, "SSH_KNOWN_HOSTS_FILE").is_some(),
         )?;
 
         let once = flag(opts.once, "RUN_ONCE");
@@ -1042,13 +1053,19 @@ mod tests {
             ("SSH_HOSTNAME", "h"),
             ("INITRD_CHECKSUM_DIR", dir_str),
             ("INITRD_TPM_ENABLE", "1"),
+            ("SSH_KNOWN_HOSTS", "h ssh-ed25519 AAAA"),
         ])
         .unwrap();
-        assert_eq!(
-            s.initrd.tpm_pcr_file,
-            Some(dir.path().join("h/initrd-checksum/pcrs"))
-        );
+        assert_eq!(s.initrd.tpm_pcr_file, Some(dir.path().join("h/pcrs")));
         assert!(s.initrd.tpm_pcr_fetch);
-        assert!(resolve(&[("SSH_HOSTNAME", "h"), ("INITRD_TPM_ENABLE", "1")]).is_err());
+        let keys = ("SSH_KNOWN_HOSTS", "h ssh-ed25519 AAAA");
+        assert!(resolve(&[("SSH_HOSTNAME", "h"), ("INITRD_TPM_ENABLE", "1"), keys]).is_err());
+        // Nor is a baseline collected from a host nobody verifies.
+        let unpinned = [
+            ("SSH_HOSTNAME", "h"),
+            ("INITRD_CHECKSUM_DIR", dir_str),
+            ("INITRD_TPM_ENABLE", "1"),
+        ];
+        assert!(resolve(&unpinned).is_err());
     }
 }

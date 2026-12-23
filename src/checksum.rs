@@ -99,7 +99,7 @@ impl Ctx {
         let script = &self.s.initrd.script;
         let mut cmd = Command::new(script);
         cmd.args(["checksum", "--quiet"])
-            .args(self.checksum_ssh_args())
+            .args(self.checksum_ssh_args(KnownHostsKind::Initrd))
             .arg("--diff")
             .arg(&baseline);
         if self.log.debug_enabled() {

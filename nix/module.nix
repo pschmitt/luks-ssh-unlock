@@ -827,6 +827,20 @@ in
       '';
     }) cfg.instances)
     ++ (mapAttrsToList (name: instance: {
+      assertion = !(instance.initrdCheck.tpm.enable && !instance.initrdCheck.enable);
+      message = "services.luks-ssh-unlocker.instances.${name} sets initrdCheck.tpm.enable without initrdCheck.enable: the TPM gate would silently be off";
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion =
+        !(
+          instance.initrdCheck.tpm.enable
+          && instance.initrdCheck.tpm.file == null
+          && instance.sshKnownHosts == ""
+          && instance.sshKnownHostsFile == null
+        );
+      message = "services.luks-ssh-unlocker.instances.${name} sets initrdCheck.tpm.enable without sshKnownHosts or sshKnownHostsFile: the PCR baseline is only collected from a booted host whose key is verified";
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
       assertion =
         !(
           instance.initrdCheck.enable
@@ -837,8 +851,8 @@ in
       message = ''
         services.luks-ssh-unlocker.instances.${name} sets initrdCheck.tpm.enable
         without initrdCheck.tpm.file or initrdCheck.dir. The PCR baseline is
-        collected from the booted host when the checksum baseline is fetched,
-        which needs INITRD_CHECKSUM_DIR (via initrdCheck.dir); without either,
+        collected from the booted host into the checksum directory, which
+        needs INITRD_CHECKSUM_DIR (via initrdCheck.dir); without either,
         the unlocker refuses to start. Set initrdCheck.dir, or
         initrdCheck.tpm.file to a baseline you manage yourself.
       '';
@@ -1355,10 +1369,11 @@ in
                           unless the target's TPM PCRs match the baseline collected
                           from the booted host. The unlocker reads the PCRs once per
                           boot it sees and writes them to
-                          `''${dir}/''${hostname}/initrd-checksum/pcrs`; until
-                          then, unlocks are refused. Needs a TPM 2.0 with its kernel
-                          driver in the initrd and Linux 5.12 or later. Lanzaboote /
-                          Secure Boot makes PCR 7 meaningful. This is a PCR value
+                          `''${dir}/''${hostname}/pcrs`; until then,
+                          unlocks are refused. Needs `sshKnownHosts` (or
+                          `sshKnownHostsFile`) for the booted host, a TPM 2.0 with
+                          its kernel driver in the initrd and Linux 5.12 or later.
+                          Lanzaboote / Secure Boot makes PCR 7 meaningful. This is a PCR value
                           check, not a TPM quote
                         '';
                         file = mkOption {
@@ -1366,7 +1381,7 @@ in
                           default = null;
                           description = ''
                             PCR baseline file (INITRD_TPM_PCR_FILE). Defaults to
-                            `''${dir}/''${hostname}/initrd-checksum/pcrs`, where
+                            `''${dir}/''${hostname}/pcrs`, where
                             the fetch writes it, so this does not need to be set
                             when `dir` is used.
                           '';

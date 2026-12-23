@@ -4620,6 +4620,7 @@ mod tests {
             checksum_file: None,
             signature_required: false,
             tpm_pcr_file: None,
+            tpm_failed: false,
             host_keys_pinned: true,
             baseline_refreshed: None,
             uptime: None,

@@ -22,10 +22,16 @@ use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
 use crate::ctx::Ctx;
+use crate::settings::KnownHostsKind;
+
+/// How long to wait after a failed collection: each attempt uploads the
+/// measurer.
+const COLLECT_RETRY: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TpmResult {
@@ -34,6 +40,23 @@ pub enum TpmResult {
     Skipped,
     Passed,
     Failed(String),
+}
+
+/// Collecting the PCR baseline of the boot the target is in; reset when it
+/// is not seen booted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PcrCollection {
+    done: bool,
+    /// Not before this, after a failed attempt.
+    retry_at: Option<Instant>,
+    /// The failure was reported; repeats go to the debug log.
+    warned: bool,
+}
+
+impl PcrCollection {
+    fn due(&self, have_baseline: bool, now: Instant) -> bool {
+        !(self.done && have_baseline) && self.retry_at.is_none_or(|at| now >= at)
+    }
 }
 
 /// One PCR line: `PCR <index> <bank> <hex>`.
@@ -160,13 +183,16 @@ impl Ctx {
     }
 
     /// Read the configured PCRs of the target, through the same SSH
-    /// transport as the checksum check. `Ok(Err)` is a failed read, `Err` an
-    /// aborted one (timeout).
-    fn read_remote_pcrs(&self) -> Result<std::result::Result<Vec<(u32, String)>, String>> {
+    /// transport as the checksum check, verified against the KIND host keys.
+    /// `Ok(Err)` is a failed read, `Err` an aborted one (timeout).
+    fn read_remote_pcrs(
+        &self,
+        kind: KnownHostsKind,
+    ) -> Result<std::result::Result<Vec<(u32, String)>, String>> {
         let script = &self.s.initrd.script;
         let mut cmd = Command::new(script);
         cmd.arg("pcrs")
-            .args(self.checksum_ssh_args())
+            .args(self.checksum_ssh_args(kind))
             .args(self.pcr_args());
         if self.log.debug_enabled() {
             cmd.arg("--debug");
@@ -225,7 +251,7 @@ impl Ctx {
             "Verifying the TPM PCRs of {} against their baseline",
             self.s.hostname
         ));
-        let actual = match self.read_remote_pcrs()? {
+        let actual = match self.read_remote_pcrs(KnownHostsKind::Initrd)? {
             Ok(actual) => actual,
             Err(why) => return Ok(TpmResult::Failed(why)),
         };
@@ -239,62 +265,85 @@ impl Ctx {
         Ok(TpmResult::Passed)
     }
 
-    /// Collect the booted host's PCRs into the fetched baseline directory.
-    /// Only when the gate collects its own baseline, and only on a new boot
-    /// (`refresh`, when the target was not seen booted by the previous
-    /// check) or when there is no baseline yet: the PCRs change only when
-    /// the target reboots. Best effort: a failure keeps the previous
-    /// baseline, or none, and the gate refuses until one is collected.
-    pub fn fetch_tpm_pcrs(&self, refresh: bool) -> Result<()> {
+    /// Collect the booted host's PCRs into the fetched baseline directory,
+    /// once per boot this process sees (they change only when the target
+    /// reboots) or when the baseline is gone. Best effort: a failure keeps
+    /// the previous baseline, or none, and is retried while the host stays
+    /// up.
+    pub fn fetch_tpm_pcrs(&mut self) -> Result<()> {
         let i = &self.s.initrd;
-        let (true, Some(baseline)) = (i.tpm_pcr_fetch, &i.tpm_pcr_file) else {
+        let (true, Some(baseline)) = (i.tpm_pcr_fetch, i.tpm_pcr_file.clone()) else {
             return Ok(());
         };
-        if !refresh && baseline.is_file() {
+        // Forcing turns host-key verification off, and a baseline must not
+        // come from a host nobody verified.
+        if self.force || !self.pcr_collection.due(baseline.is_file(), Instant::now()) {
             return Ok(());
         }
+        // Set first, so that an attempt that times out waits as well.
+        self.pcr_collection.retry_at = Some(Instant::now() + COLLECT_RETRY);
+        match self.collect_tpm_pcrs(&baseline)? {
+            Ok(()) => {
+                self.pcr_collection = PcrCollection {
+                    done: true,
+                    ..PcrCollection::default()
+                };
+            }
+            Err(why) => {
+                let msg = format!(
+                    "Cannot collect the TPM PCRs of {}: {why}. Retrying every {}s while it is up.",
+                    self.s.hostname,
+                    COLLECT_RETRY.as_secs()
+                );
+                if self.pcr_collection.warned {
+                    self.log.debug(msg);
+                } else {
+                    self.log.warn(msg);
+                }
+                self.pcr_collection.warned = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the booted host's PCRs and store them in BASELINE. Like
+    /// [`Ctx::read_remote_pcrs`], `Ok(Err)` is a failure and `Err` a timeout.
+    fn collect_tpm_pcrs(&self, baseline: &Path) -> Result<std::result::Result<(), String>> {
         let Some(dir) = baseline.parent() else {
-            return Ok(());
+            return Ok(Err(format!("{} has no directory", baseline.display())));
         };
         if let Err(e) = fs::create_dir_all(dir) {
-            self.log
-                .warn(format!("Cannot create {}: {e}", dir.display()));
-            return Ok(());
+            return Ok(Err(format!("cannot create {}: {e}", dir.display())));
         }
-        let actual = match self.read_remote_pcrs()? {
+        let actual = match self.read_remote_pcrs(KnownHostsKind::Default)? {
             Ok(actual) => actual,
-            Err(why) => {
-                self.log.warn(format!(
-                    "Cannot collect the TPM PCRs of {}: {why}",
-                    self.s.hostname
-                ));
-                return Ok(());
-            }
+            Err(why) => return Ok(Err(why)),
         };
-        let text = render(&actual, &i.tpm_pcr_bank);
+        let text = render(&actual, &self.s.initrd.tpm_pcr_bank);
         // The host directory lock fetch_initrd_checksum takes too.
-        let host_dir = dir.parent().unwrap_or(dir);
-        let lock = fs::File::open(host_dir)?;
+        let lock = match fs::File::open(dir) {
+            Ok(lock) => lock,
+            Err(e) => return Ok(Err(format!("cannot open {}: {e}", dir.display()))),
+        };
         // SAFETY: the descriptor belongs to `lock`, which remains open until
         // this function returns. flock does not access Rust memory.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
+            let e = std::io::Error::last_os_error();
+            return Ok(Err(format!("cannot lock {}: {e}", dir.display())));
         }
         if fs::read_to_string(baseline).ok().as_deref() == Some(text.as_str()) {
             self.log
                 .debug(format!("TPM PCR baseline of {} unchanged", self.s.hostname));
-            return Ok(());
+            return Ok(Ok(()));
         }
         if let Err(e) = write_atomically(baseline, &text) {
-            self.log
-                .warn(format!("Cannot write {}: {e}", baseline.display()));
-            return Ok(());
+            return Ok(Err(format!("cannot write {}: {e}", baseline.display())));
         }
         self.log.info(format!(
             "Updated the stored TPM PCR baseline of {}",
             self.s.hostname
         ));
-        Ok(())
+        Ok(Ok(()))
     }
 }
 
@@ -381,6 +430,26 @@ mod tests {
         let text = render(&values, "sha256");
         let parsed = parse_pcrs(&text).unwrap();
         assert_eq!(select(&parsed, &[0, 7], "sha256").unwrap(), values);
+    }
+
+    #[test]
+    fn collection_is_retried_after_a_while_and_done_once_per_boot() {
+        let now = Instant::now();
+        let fresh = PcrCollection::default();
+        // A new boot refreshes an existing baseline too.
+        assert!(fresh.due(true, now) && fresh.due(false, now));
+        let failed = PcrCollection {
+            retry_at: Some(now + COLLECT_RETRY),
+            ..PcrCollection::default()
+        };
+        assert!(!failed.due(true, now) && !failed.due(false, now));
+        assert!(failed.due(true, now + COLLECT_RETRY));
+        let done = PcrCollection {
+            done: true,
+            ..PcrCollection::default()
+        };
+        assert!(!done.due(true, now));
+        assert!(done.due(false, now));
     }
 
     #[test]

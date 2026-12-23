@@ -64,7 +64,7 @@ The jumphost's host key is checked against both known_hosts sets.
 | `INITRD_CHECKSUM_MEASURE_DIR` | | the packaged measurers | Directory of the static `initrd-measure-ARCH` binaries uploaded to the target. |
 | `PARANOID` | `--paranoid` | | No effect; kept for old configurations. The measurer is always uploaded. |
 | `INITRD_CHECKSUM_REQUIRE_SIGNATURE` | `--require-signature` | off | Refuse unless the baseline has a valid signature. |
-| `INITRD_TPM_ENABLE` | `--tpm` | off | Refuse the unlock unless the target's TPM PCRs match the baseline collected from the booted host into `<INITRD_CHECKSUM_DIR>/<host>/initrd-checksum/pcrs`. Needs `INITRD_CHECKSUM_DIR`. |
+| `INITRD_TPM_ENABLE` | `--tpm` | off | Refuse the unlock unless the target's TPM PCRs match the baseline collected from the booted host into `<INITRD_CHECKSUM_DIR>/<host>/pcrs`. Needs `INITRD_CHECKSUM_DIR` and the booted host's key in `SSH_KNOWN_HOSTS` or `SSH_KNOWN_HOSTS_FILE`. |
 | `INITRD_TPM_PCR_FILE` | `--tpm-pcr-file` | | A PCR baseline you manage yourself (`PCR <index> <bank> <hex>` lines); enables the gate without collecting. |
 | `INITRD_TPM_PCRS` | `--tpm-pcrs` | `7` | PCR indices to check, comma-separated. 10, 11 and 15-23 are rejected. See [measured boot](how-it-works.md#measured-boot-tpm-pcrs). |
 | `INITRD_TPM_PCR_BANK` | `--tpm-pcr-bank` | `sha256` | PCR algorithm bank: `sha1`, `sha256`, `sha384` or `sha512`. |

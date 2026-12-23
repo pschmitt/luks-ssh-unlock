@@ -12,7 +12,7 @@ use crate::log::Level;
 use crate::notify::Event;
 use crate::probe::InitrdProbe;
 use crate::process::is_timeout;
-use crate::tpm::TpmResult;
+use crate::tpm::{PcrCollection, TpmResult};
 
 /// What a check found. Repeated states are logged once, so a host that stays
 /// up (or down) does not fill the journal.
@@ -79,11 +79,14 @@ impl Ctx {
         self.pin_connect_address()?;
         let host = self.s.hostname.clone();
 
-        if self.healthcheck()? {
+        let booted = self.healthcheck();
+        if !matches!(booted, Ok(true)) {
+            // It may be rebooting: the next booted system is a new boot.
+            self.pcr_collection = PcrCollection::default();
+        }
+        if booted? {
             self.fetch_initrd_checksum()?;
-            // The PCRs only change across a reboot: collect them once per
-            // boot this daemon sees.
-            self.fetch_tpm_pcrs(self.state != Some(State::Booted))?;
+            self.fetch_tpm_pcrs()?;
             self.transition(
                 State::Booted,
                 Level::Info,

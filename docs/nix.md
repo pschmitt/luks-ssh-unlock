@@ -135,9 +135,9 @@ bumps reuse them from the cache.
   fetched.
 - `initrdCheck.tpm.enable` adds a measured-boot gate: the target's TPM PCRs
   must match a baseline collected from the booted host once per boot
-  (written to `${dir}/${hostname}/initrd-checksum/pcrs`). Needs a TPM 2.0
-  with its driver in the initrd and `initrdCheck.dir`; Lanzaboote / Secure
-  Boot makes the default, PCR 7, meaningful. PCRs that change with every
+  (written to `${dir}/${hostname}/pcrs`). Needs a TPM 2.0 with its driver in
+  the initrd, `initrdCheck.dir` and the booted host's key in `sshKnownHosts`
+  or `sshKnownHostsFile`; Lanzaboote / Secure Boot makes the default, PCR 7, meaningful. PCRs that change with every
   generation (4, 8, 9) refuse every reboot into a new one; see
   [measured boot](how-it-works.md#measured-boot-tpm-pcrs).
 
