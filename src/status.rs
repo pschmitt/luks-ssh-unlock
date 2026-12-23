@@ -52,6 +52,9 @@ pub struct Report {
     pub checksum_file: Option<String>,
     pub signature_required: bool,
     pub tpm_pcr_file: Option<String>,
+    /// The TPM PCR gate, not the checksum, is why this is not unlockable.
+    #[serde(skip)]
+    pub tpm_failed: bool,
     pub host_keys_pinned: bool,
     #[serde(serialize_with = "crate::timestamp::serialize_optional")]
     pub baseline_refreshed: Option<Timestamp>,
@@ -171,6 +174,7 @@ impl Ctx {
                 .tpm_pcr_file
                 .as_ref()
                 .map(|f| f.display().to_string()),
+            tpm_failed: false,
             host_keys_pinned: s.has_regular_host_keys() && s.has_initrd_host_keys(),
             baseline_refreshed,
             uptime: None,
@@ -234,8 +238,7 @@ impl Ctx {
                     };
                     if let TpmResult::Failed(reason) = &tpm {
                         note(Severity::Error, reason.clone());
-                    }
-                    if let TpmResult::Failed(reason) = &tpm {
+                        report.tpm_failed = true;
                         TargetState::Initrd(format!("refusing to unlock: {reason}"))
                     } else {
                         match result {

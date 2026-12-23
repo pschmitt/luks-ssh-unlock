@@ -95,8 +95,10 @@ is the previous boot's: the first time the unlocker sees the host booted
 after a reboot (or when there is no baseline yet), it reads the PCRs over
 SSH with the uploaded measurer, from
 `/sys/class/tpm/tpm0/pcr-<bank>/<index>`, and writes them to
-`<dir>/<hostname>/initrd-checksum/pcrs`. Until a baseline exists, unlocks
-are refused. The target needs a TPM 2.0, its kernel driver (`tpm_crb` or
+`<dir>/<hostname>/pcrs`. That connection is verified against the regular
+host keys, which must be configured. A failed read is retried every five
+minutes while the host stays up. Until a baseline exists, unlocks are
+refused. The target needs a TPM 2.0, its kernel driver (`tpm_crb` or
 `tpm_tis`) in the initrd, and Linux 5.12 or later; no `tpm2-tools`.
 
 Only PCRs that stay the same from one boot to the next work:
@@ -119,9 +121,10 @@ Only PCRs that stay the same from one boot to the next work:
   initrd's. They are rejected.
 
 After a legitimate change (a firmware update, new Secure Boot keys), unlock
-once with `--force` after checking the target; the next boot the unlocker
-sees refreshes the baseline. Like the checksum baseline, it trusts what the
-booted host reports.
+once with `--force` after checking the target; the running unlocker then
+refreshes the baseline when it sees the host booted. A process that is itself
+forced never collects one, as it does not verify host keys. Like the
+checksum baseline, it trusts what the booted host reports.
 
 This is a PCR *value* check, not attestation: nothing proves the values
 came from this machine's TPM rather than its sysfs, so a target whose

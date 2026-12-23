@@ -17,6 +17,7 @@ use crate::daemon::State;
 use crate::log::Logger;
 use crate::process::{self, Output, TimedOut, shell_quote};
 use crate::settings::{IpFamily, KnownHostsKind, Settings};
+use crate::tpm::PcrCollection;
 
 /// What the context is used for. Status probes never send notifications.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +61,8 @@ pub struct Ctx {
     pub pinned: Option<String>,
     pub deadline: Instant,
     pub state: Option<State>,
+    /// How far collecting the PCR baseline of the current boot got.
+    pub pcr_collection: PcrCollection,
     pub passphrase: Option<Zeroizing<String>>,
 }
 
@@ -174,6 +177,7 @@ impl Ctx {
             pinned: None,
             deadline: Instant::now() + Duration::from_secs(3600),
             state: None,
+            pcr_collection: PcrCollection::default(),
             passphrase: None,
         })
     }
@@ -423,7 +427,10 @@ impl Ctx {
 
     /// The identity, known_hosts and `-o` options the initrd-checksum helper
     /// needs to reach the target the same way.
-    pub fn checksum_ssh_args(&self) -> Vec<String> {
+    ///
+    /// KIND picks the host keys: the initrd's while the target waits in it,
+    /// the regular ones for the booted system.
+    pub fn checksum_ssh_args(&self, kind: KnownHostsKind) -> Vec<String> {
         let ep = self.endpoint();
         let mut args = vec![
             "--host".to_string(),
@@ -433,7 +440,7 @@ impl Ctx {
             "--identity".into(),
             self.key.display().to_string(),
         ];
-        match self.known_hosts_path(KnownHostsKind::Initrd) {
+        match self.known_hosts_path(kind) {
             Some(path) => args.extend(["--known-hosts-file".into(), path.display().to_string()]),
             None => args.push("--insecure-ssh".into()),
         }
@@ -594,9 +601,32 @@ mod tests {
         assert!(opts.iter().any(|a| a == "StrictHostKeyChecking=yes"));
         assert!(c.s.skip_port_check);
         assert!(
-            c.checksum_ssh_args()
+            c.checksum_ssh_args(KnownHostsKind::Initrd)
                 .iter()
                 .any(|a| a.contains("ProxyCommand=/usr/bin/proxy guest.example 22"))
+        );
+    }
+
+    #[test]
+    fn checksum_args_use_the_host_keys_of_the_system_they_measure() {
+        let (c, _d) = ctx(&[
+            ("SSH_HOSTNAME", "h.example"),
+            ("SSH_KNOWN_HOSTS", "h.example ssh-ed25519 AAAA"),
+            ("SSH_INITRD_KNOWN_HOSTS", "h.example ssh-ed25519 BBBB"),
+        ]);
+        for kind in [KnownHostsKind::Default, KnownHostsKind::Initrd] {
+            let args = c.checksum_ssh_args(kind);
+            let expected = c.known_hosts_path(kind).unwrap().display().to_string();
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "--known-hosts-file" && w[1] == expected),
+                "{args:?}"
+            );
+            assert!(!args.contains(&"--insecure-ssh".to_string()));
+        }
+        assert_ne!(
+            c.checksum_ssh_args(KnownHostsKind::Default),
+            c.checksum_ssh_args(KnownHostsKind::Initrd)
         );
     }
 
