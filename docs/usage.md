@@ -78,6 +78,10 @@ luks-ssh-unlock release rofl-10
   own fixed directory (`services.luks-ssh-unlock.holdsDir`) and records the
   caller's uid in `by`. A hold is safe to place from an unprivileged watcher; lifting
   one is an admin action.
+- A controller does not confirm the baseline of a held target
+  (`--check-collected`), so a workflow that asks before rebooting does not
+  reboot a host that would then stay locked. The target learns that it is held,
+  not why. A reboot by hand does not ask.
 - The dashboard marks a held target prominently (icon `⊘`, "ON HOLD since ...",
   the reason, in the details), and `h` / `H` hold and release.
 
@@ -137,6 +141,7 @@ healthcheck, integrity checks, host keys, uptime) in a dialog.
 | `u` | Unlock the selected target, after confirmation. All checks still apply. |
 | `F` | Force unlock, after confirmation. Skips the integrity and host-key checks. |
 | `h` | Hold the selected target, at once (a hold only ever stops an unlock). See [Holds](#holds). |
+| `o` | Open the selected target's console and give it the keyboard. |
 | `H` | Release the hold of the selected target, after confirmation (needs the admin helper group, or write access to the holds directory). |
 | `S` | Stop the selected target's systemd service, or start it when it is not running (needs the helper's admin group when the target is helper-backed; otherwise the unit must be controllable by the user). The dashboard warns about a stopped service. |
 | `PageUp`/`PageDown`, `Home`/`End` | Scroll the activity, oldest/newest |
@@ -187,6 +192,13 @@ line by line, as before.
 ```sh
 luks-ssh-unlock tui --extra-command 'oci=@oci-console {name}'
 ```
+
+Consoles and desktops do not connect on their own: the pane says "not
+connected" until you press `o` (or `Enter` in the pane). Showing another
+target or view closes the console again. To connect as soon as a target is
+shown, use `--auto-open-consoles` or the NixOS option
+`services.luks-ssh-unlock.tui.autoOpenConsoles`. Commands without `@` always
+run.
 
 While such a console has the focus (click it, or move the focus with
 `Shift`+arrows or `Tab`; its border turns yellow) it captures the keyboard:

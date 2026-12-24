@@ -215,6 +215,22 @@ pkgs.testers.runNixOSTest {
           controller.succeed("systemctl stop luks-ssh-unlock-target.service")
           controller.succeed("cmp /tmp/private/baselines/target/initrd-checksum/checksum /tmp/v2")
 
+      with subtest("a held target gets no confirmation to reboot"):
+          collected = "/run/current-system/luks-ssh-unlock-initrd-baseline --check-collected"
+          hold_file = "/var/lib/luks-ssh-unlock/holds/target.json"
+          target.succeed(collected)
+          controller.succeed("${package}/bin/luks-ssh-unlock hold target --reason secret-reason --by test")
+          output = target.fail(f"{collected} 2>&1")
+          assert "on hold" in output, output
+          assert "secret-reason" not in output, output
+          controller.succeed("${package}/bin/luks-ssh-unlock release target")
+          target.succeed(collected)
+          # A hold file nobody can parse blocks too.
+          controller.succeed(f"echo broken > {hold_file}")
+          target.fail(collected)
+          controller.succeed(f"rm {hold_file}")
+          target.succeed(collected)
+
       with subtest("the receiver rejects shell commands and symlink archives"):
           target.fail("ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/controller-known-hosts -i /etc/push-key luks-ssh-unlock-push-target@controller 'touch /tmp/escaped' </dev/null")
           controller.fail("test -e /tmp/escaped")

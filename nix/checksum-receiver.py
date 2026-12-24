@@ -26,15 +26,39 @@ def file_hash(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def blocked_by_hold(holds_dir, names):
+    """Is there a hold file for one of the names?
+
+    Fails closed like the unlocker: only a missing file means "no hold". One
+    that is corrupt or cannot be looked up counts as a hold.
+    """
+    for name in names:
+        try:
+            os.lstat(holds_dir / f"{name}.json")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        return True
+    return False
+
+
 def main():
     destination = Path(sys.argv[1])
     instance = sys.argv[2]
     allow_push = sys.argv[3] == "push"
+    holds_dir = Path(sys.argv[4])
+    hostname = sys.argv[5]
     command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
     if command.startswith("check "):
         parts = command.split()
         if len(parts) != 3 or any(not re.fullmatch(r"[0-9a-f]{64}", part) for part in parts[1:]):
             raise ValueError("invalid baseline check")
+        # The target asks this before it reboots. A held target would stay
+        # locked, so do not confirm. It may be compromised: it learns that it
+        # is on hold, not why.
+        if blocked_by_hold(holds_dir, (instance, hostname)):
+            raise ValueError("this target is on hold and would not be unlocked")
         lock = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(lock, fcntl.LOCK_SH)

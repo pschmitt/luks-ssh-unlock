@@ -112,6 +112,11 @@ enum Cmd {
         /// [default: /etc/luks-ssh-unlock/tui-commands]
         #[arg(long = "extra-command", value_name = "[LABEL=]COMMAND")]
         extra_commands: Vec<String>,
+        /// Connect to the selected target's console right away, instead of
+        /// waiting for `o` or Enter
+        /// [default: whether /etc/luks-ssh-unlock/tui-auto-open-consoles exists]
+        #[arg(long)]
+        auto_open_consoles: bool,
     },
     /// Connect to a provider's interactive console
     Console {
@@ -232,6 +237,7 @@ fn real_main() -> Result<bool> {
             refresh: TUI_REFRESH_SECS,
             filter: None,
             extra_commands: Vec::new(),
+            auto_open_consoles: false,
         },
         None => Cmd::Run,
     };
@@ -278,6 +284,7 @@ fn real_main() -> Result<bool> {
             refresh,
             filter,
             extra_commands,
+            auto_open_consoles,
         } => {
             // The dashboard and the consoles it starts act as the invoking
             // user, with that user's keys and environment: root is neither
@@ -321,6 +328,7 @@ fn real_main() -> Result<bool> {
                 Duration::from_secs(refresh.max(5)),
                 extras,
                 filter.unwrap_or_default(),
+                auto_open_consoles || tui::default_auto_open(),
             )?;
             Ok(true)
         }

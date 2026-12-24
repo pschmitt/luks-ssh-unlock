@@ -28,6 +28,12 @@ options and the container interface are compatible.
   baseline and let reboot workflows verify collection before proceeding.
 - Restricted receiver accounts can be configured to reject baseline submissions
   while answering baseline status checks.
+- A controller does not confirm a baseline (`--check-collected`) while the
+  target is on hold, so a reboot workflow that asks first does not reboot a
+  host into an initrd that nobody would unlock.
+- The dashboard opens a target's console or desktop only when asked (`o`, or
+  Enter in its pane), no longer as soon as the target is selected.
+  `--auto-open-consoles` or `tui.autoOpenConsoles` brings that back.
 
 - Holds: `luks-ssh-unlock hold TARGET [--reason TEXT] [--by WHO]`, `release
   TARGET` and `holds [--json]` stop the passphrase from being sent to a target

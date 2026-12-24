@@ -118,6 +118,15 @@ pub fn default_extras() -> Vec<ExtraCmd> {
     read_extras(&PathBuf::from(DEFAULT_CONFIG_DIR).join("tui-commands"))
 }
 
+/// Whether the machine's configuration lets the dashboard open consoles on
+/// its own: `/etc/luks-ssh-unlock/tui-auto-open-consoles` exists. The NixOS
+/// module writes it.
+pub fn default_auto_open() -> bool {
+    PathBuf::from(DEFAULT_CONFIG_DIR)
+        .join("tui-auto-open-consoles")
+        .exists()
+}
+
 /// A target's commands: the common ones, with its own `<name>.tui-commands`
 /// replacing those of the same label or adding new ones. An empty command
 /// removes the label for this target.
@@ -1109,6 +1118,11 @@ struct App {
     extra_idx: usize,
     extra_scroll: usize,
     extra_run: Option<ExtraRun>,
+    /// Open the selected target's console without being asked to.
+    auto_open: bool,
+    /// The console the user opened (target, command), until another target
+    /// or view is shown.
+    opened: Option<(usize, usize)>,
     extra_gen: u64,
     /// Rows and columns of the console pane at the last frame, for the next
     /// interactive command to start with.
@@ -1532,6 +1546,7 @@ pub fn run(
     refresh: Duration,
     extras: Vec<ExtraCmd>,
     filter: String,
+    auto_open: bool,
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel::<Msg>();
     let mut targets = Vec::new();
@@ -1710,6 +1725,8 @@ pub fn run(
         filter,
         filtering: false,
         has_extras,
+        auto_open,
+        opened: None,
         extra_idx: 0,
         extra_scroll: 0,
         extra_run: None,
@@ -1934,6 +1951,9 @@ impl App {
             let t = self.selected();
             (!self.targets[t].cmds.is_empty()).then(|| (t, self.extra_c(t)))
         };
+        if self.opened != want {
+            self.opened = None;
+        }
         if self
             .extra_run
             .as_ref()
@@ -1955,6 +1975,9 @@ impl App {
             self.restart_wait = None;
         }
         let Some((t, c)) = want else { return };
+        if !self.console_opened(t, c) {
+            return;
+        }
         let refresh = self.refresh;
         let target = &mut self.targets[t];
         if target.error.is_some() {
@@ -2177,6 +2200,32 @@ impl App {
         self.targets[t].cmds.get(c)?.is_console().then_some((t, c))
     }
 
+    /// May this pane's command run? A console connects only once the user
+    /// asked for it (connecting shows up in the provider's audit log and can
+    /// end somebody else's session); other commands always run.
+    fn console_opened(&self, t: usize, c: usize) -> bool {
+        self.auto_open || self.opened == Some((t, c)) || !self.targets[t].cmds[c].is_console()
+    }
+
+    /// The pane shows a console that was neither opened nor has ended.
+    fn console_waiting(&self, t: usize, c: usize) -> bool {
+        !self.console_opened(t, c) && self.targets[t].extra[c].finished_at.is_none()
+    }
+
+    /// Open the selected target's console and give it the keyboard.
+    fn open_console(&mut self) {
+        let Some((t, c)) = self.console_cmd() else {
+            return;
+        };
+        self.focus = Focus::Extra;
+        if self.console_opened(t, c) {
+            return;
+        }
+        self.opened = Some((t, c));
+        self.targets[t].extra[c].finished_at = None;
+        self.extra_scroll = 0;
+    }
+
     /// Show the target's next extra command (such as the serial console
     /// after the graphical one).
     fn cycle_extra(&mut self, t: usize) {
@@ -2212,6 +2261,7 @@ impl App {
             let slot = &target.extra[c];
             // A view-only desktop leaves the keyboard to the dashboard.
             target.error.is_none()
+                && self.console_opened(t, c)
                 && (slot.running || slot.finished_at.is_none())
                 && !(target.cmds[c].vnc.is_some() && self.vnc_view_only(t, c))
         })
@@ -2249,6 +2299,14 @@ impl App {
             self.focus = Focus::List;
             self.extra_full = false;
             return true;
+        }
+        if !self.console_opened(t, c) {
+            if is_console_restart(code, mods) || (code == KeyCode::Enter && mods.is_empty()) {
+                self.open_console();
+                return true;
+            }
+            // Nothing to type into yet: the dashboard has the keyboard.
+            return false;
         }
         if is_console_restart(code, mods) {
             if self.targets[t].cmds[c].vnc.is_some() {
@@ -2602,6 +2660,7 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => self.quit = true,
             KeyCode::Char('c') | KeyCode::F(6) if self.has_extras && n > 0 => self.cycle_extra(sel),
+            KeyCode::Char('o') if self.has_extras && n > 0 => self.open_console(),
             KeyCode::Down | KeyCode::Char('j') if n > 0 && self.focus == Focus::List => {
                 self.select((pos + 1) % n)
             }
@@ -3115,7 +3174,7 @@ impl App {
                 pick(
                     footer.width,
                     &[
-                        " Ctrl+P / switch host · ↑↓ next/previous host · ⇧↑↓/Tab focus pane · drag the border to resize · b host list · i details · r/R refresh · u unlock · F force · h hold · H release · S service · l full-screen activity · C full-screen console · c next view · ? help · q quit",
+                        " Ctrl+P / switch host · ↑↓ next/previous host · ⇧↑↓/Tab focus pane · drag the border to resize · b host list · i details · r/R refresh · u unlock · F force · h hold · H release · S service · l full-screen activity · C full-screen console · c next view · o open console · ? help · q quit",
                         " Ctrl+P switch host · ↑↓ host · ⇧↑↓/Tab focus · i info · r/R refresh · u unlock · F force · h hold · H release · S service · l log · C console · ? help · q quit",
                         " Ctrl+P switch · ↑↓ host · r refresh · u unlock · q quit",
                         " ^P · ↑↓ · r · u · q",
@@ -3174,6 +3233,10 @@ impl App {
             ("l", "activity full screen (l or Esc goes back)"),
             ("C", "console (extra command) full screen"),
             ("c", "next console command"),
+            (
+                "o",
+                "open the console (also Enter in its pane); it closes when another host or view is shown",
+            ),
             (
                 "Ctrl+]",
                 "interactive console: give the keyboard back to the dashboard",
@@ -3681,6 +3744,7 @@ impl App {
             return;
         }
         let c = self.extra_c(idx);
+        let waiting = self.console_waiting(idx, c);
         let (cmd, slot) = (&t.cmds[c], &t.extra[c]);
         let mut title = format!(" {} · {}", cmd.label, t.name);
         if t.cmds.len() > 1 {
@@ -3693,6 +3757,8 @@ impl App {
             title.push_str(" · live");
         } else if slot.finished_at.is_some() {
             title.push_str(" · ended");
+        } else if waiting {
+            title.push_str(" · not connected");
         } else {
             title.push_str(" · starting");
         }
@@ -3700,6 +3766,30 @@ impl App {
             title.push_str(&format!(" · ↑{}", self.extra_scroll));
         }
         title.push(' ');
+        if waiting {
+            let block = pane().title(title).border_style(self.border(Focus::Extra));
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            // The size a console gets when it is opened.
+            if inner.width > 0 && inner.height > 0 {
+                self.console_size = (inner.height, inner.width);
+            }
+            let key = if self.focus == Focus::Extra {
+                "Enter or o"
+            } else {
+                "o"
+            };
+            render_loading(
+                f,
+                inner,
+                vec![
+                    Line::from("The console is not connected".bold()),
+                    Line::default(),
+                    Line::from(format!("{key} opens it")),
+                ],
+            );
+            return;
+        }
         if cmd.vnc.is_some() {
             let opts = PaneOptions {
                 title: &title,
@@ -4118,6 +4208,8 @@ mod tests {
             filter: String::new(),
             filtering: false,
             has_extras: false,
+            auto_open: true,
+            opened: None,
             extra_idx: 0,
             extra_scroll: 0,
             extra_run: None,
@@ -5072,6 +5164,67 @@ mod tests {
             a.stop_extra(true);
             assert!(gone(new_pgid));
         }
+    }
+
+    /// A dashboard that waits for the user before it opens a console.
+    fn waiting_app(cmds: Vec<ExtraCmd>) -> (App, Receiver<Msg>) {
+        let (tx, rx) = mpsc::channel();
+        let mut a = app(2);
+        a.msg_tx = tx;
+        a.auto_open = false;
+        set_extras(&mut a, cmds);
+        a.fetch_extra();
+        (a, rx)
+    }
+
+    #[test]
+    fn a_console_opens_only_when_asked() {
+        for key in [KeyCode::Enter, KeyCode::F(5), KeyCode::Char('o')] {
+            let (mut a, _rx) = waiting_app(vec![ExtraCmd::parse("con=@sleep 30")]);
+            let text = render(&mut a, 160, 40);
+            assert!(text.contains("not connected"), "{text}");
+            assert!(a.extra_run.is_none());
+            a.focus = Focus::Extra;
+            assert!(!a.console_captured());
+            a.fetch_extra();
+            assert!(a.extra_run.is_none(), "focus alone must not connect");
+            a.key(key, KeyModifiers::NONE);
+            a.fetch_extra();
+            assert!(a.extra_run.is_some(), "{key:?}");
+            assert!(a.console_captured());
+            // Another host: it closes, and does not come back on its own.
+            a.select(1);
+            a.fetch_extra();
+            assert!(a.extra_run.is_none());
+            a.select(0);
+            a.fetch_extra();
+            assert!(a.extra_run.is_none());
+        }
+    }
+
+    #[test]
+    fn a_waiting_console_leaves_the_keyboard_to_the_dashboard() {
+        let (mut a, _rx) = waiting_app(vec![ExtraCmd::parse("con=@sleep 30")]);
+        a.focus = Focus::Extra;
+        a.key(KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(a.quit);
+    }
+
+    #[test]
+    fn plain_commands_still_run_on_their_own() {
+        let (mut a, _rx) = waiting_app(vec![ExtraCmd::parse("log=sleep 30")]);
+        assert!(a.extra_run.is_some());
+        a.stop_extra(true);
+    }
+
+    #[test]
+    fn a_desktop_waits_too() {
+        let mut a = vnc_app(false);
+        a.auto_open = false;
+        a.fetch_extra();
+        let text = render(&mut a, 160, 40);
+        assert!(text.contains("not connected"), "{text}");
+        assert!(a.viewer.is_none());
     }
 
     #[test]

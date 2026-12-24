@@ -34,6 +34,8 @@ let
           "${toString instance.initrdCheck.dir}/${instance.hostname}/initrd-checksum"
           name
           (if instance.initrdCheck.pushReceiver.allowPush then "push" else "status-only")
+          (toString cfg.holdsDir)
+          instance.hostname
         ]
       }
     '';
@@ -703,6 +705,9 @@ in
       ) (filterAttrs (_: instance: instance.consoleName != null) cfg.instances))
       // optionalAttrs (cfg.tui.extraCommands != [ ]) {
         "luks-ssh-unlock/tui-commands".text = concatStringsSep "\n" cfg.tui.extraCommands + "\n";
+      }
+      // optionalAttrs cfg.tui.autoOpenConsoles {
+        "luks-ssh-unlock/tui-auto-open-consoles".text = "";
       };
 
     warnings = concatLists (
@@ -1054,6 +1059,16 @@ in
           `/etc/luks-ssh-unlock/tui-commands`.
         '';
         example = literalExpression ''[ "console=zsh -lc 'zhj openstack::console-log {host}'" ]'';
+      };
+      autoOpenConsoles = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Connect to the selected target's interactive console or desktop as
+          soon as the dashboard shows it. Off, it connects only on `o` or
+          Enter: a connection shows up in the provider's audit log and may end
+          another session.
+        '';
       };
       consoleConfigFile = mkOption {
         type = types.str;
