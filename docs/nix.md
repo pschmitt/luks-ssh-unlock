@@ -133,5 +133,12 @@ bumps reuse them from the cache.
 - `initrdCheck.requireSignature` refuses unsigned baselines; enable it once
   every target has a signed one, and set `initrdCheck.dir` so baselines are
   fetched.
+- `initrdCheck.tpm.enable` adds a measured-boot gate: the target's TPM PCRs
+  must match a baseline collected from the booted host once per boot
+  (written to `${dir}/${hostname}/pcrs`). Needs a TPM 2.0 with its driver in
+  the initrd, `initrdCheck.dir` and the booted host's key in `sshKnownHosts`
+  or `sshKnownHostsFile`; Lanzaboote / Secure Boot makes the default, PCR 7, meaningful. PCRs that change with every
+  generation (4, 8, 9) refuse every reboot into a new one; see
+  [measured boot](how-it-works.md#measured-boot-tpm-pcrs).
 
 `nix/module.nix` documents every option.

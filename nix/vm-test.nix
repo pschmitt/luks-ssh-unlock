@@ -2,6 +2,8 @@
 # and the controller measures it over SSH with initrd-checksum against the
 # baseline its image gives. Then it tampers with the running initrd, and
 # finally boots the target and compares the baseline its activation wrote.
+# The target has a software TPM: its PCRs are read in the initrd and on the
+# booted system, and the controller collects them as the gate's baseline.
 {
   pkgs,
   nixosModule,
@@ -11,6 +13,12 @@ let
   # The snakeoil keys of nixpkgs' own initrd SSH test.
   keys = "${pkgs.path}/nixos/tests/initrd-network-ssh";
   hostKey = "/etc/ssh/initrd/ssh_host_ed25519_key";
+  # The booted target has a host key of its own, as real deployments do.
+  bootedKey = pkgs.runCommand "booted-host-key" { nativeBuildInputs = [ pkgs.openssh ]; } ''
+    mkdir "$out"
+    ssh-keygen -q -t ed25519 -N "" -C booted -f "$out/key"
+    echo "target $(cut -d' ' -f1,2 "$out/key.pub")" > "$out/known_hosts"
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "luks-ssh-unlock-initrd-checksum";
@@ -20,7 +28,11 @@ pkgs.testers.runNixOSTest {
       { lib, ... }:
       {
         imports = [ nixosModule ];
-        virtualisation.cores = 2;
+        virtualisation = {
+          cores = 2;
+          # swtpm, with its kernel driver in the initrd.
+          tpm.enable = true;
+        };
         services.luks-ssh-unlock = {
           # Without instances: only the activation snippet.
           enable = true;
@@ -41,10 +53,10 @@ pkgs.testers.runNixOSTest {
         };
         environment.etc = {
           "ssh/ssh_host_ed25519_key" = {
-            source = "${keys}/ssh_host_ed25519_key";
+            source = "${bootedKey}/key";
             mode = "0600";
           };
-          "ssh/ssh_host_ed25519_key.pub".source = "${keys}/ssh_host_ed25519_key.pub";
+          "ssh/ssh_host_ed25519_key.pub".source = "${bootedKey}/key.pub";
           push-key = {
             source = "${keys}/id_ed25519";
             mode = "0600";
@@ -54,16 +66,19 @@ pkgs.testers.runNixOSTest {
         services.openssh.enable = true;
         users.users.root.openssh.authorizedKeys.keys = [ (lib.readFile "${keys}/id_ed25519.pub") ];
         testing.initrdBackdoor = true;
-        boot.initrd.network = {
-          enable = true;
-          ssh = {
+        boot.initrd = {
+          kernelModules = [ "tpm_tis" ];
+          network = {
             enable = true;
-            authorizedKeys = [ (lib.readFile "${keys}/id_ed25519.pub") ];
-            # Where real deployments keep it, so it is left out like there.
-            hostKeys = [ hostKey ];
+            ssh = {
+              enable = true;
+              authorizedKeys = [ (lib.readFile "${keys}/id_ed25519.pub") ];
+              # Where real deployments keep it, so it is left out like there.
+              hostKeys = [ hostKey ];
+            };
           };
+          secrets.${hostKey} = lib.mkForce "${keys}/ssh_host_ed25519_key";
         };
-        boot.initrd.secrets.${hostKey} = lib.mkForce "${keys}/ssh_host_ed25519_key";
       };
 
     controller = { lib, ... }: {
@@ -76,7 +91,8 @@ pkgs.testers.runNixOSTest {
           hostname = "target";
           key = "/etc/sshKey";
           passphraseFile = "/etc/luks-test-passphrase";
-          sshKnownHosts = "target ${lib.readFile "${keys}/ssh_host_ed25519_key.pub"}";
+          sshKnownHostsFile = "${bootedKey}/known_hosts";
+          initrdKnownHosts = "target ${lib.readFile "${keys}/ssh_host_ed25519_key.pub"}";
           healthcheck = {
             enable = true;
             command = "${pkgs.coreutils}/bin/true";
@@ -84,6 +100,13 @@ pkgs.testers.runNixOSTest {
           initrdCheck = {
             enable = true;
             dir = "/tmp/private/baselines";
+            tpm = {
+              enable = true;
+              pcrs = [
+                0
+                7
+              ];
+            };
             pushReceiver = {
               enable = true;
               authorizedKeysFile = "/etc/target-push-key.pub";
@@ -135,6 +158,7 @@ pkgs.testers.runNixOSTest {
     in
     ''
       check = "initrd-checksum check --quiet --insecure-ssh -i /etc/sshKey -H target"
+      pcrs = "initrd-checksum pcrs --quiet --insecure-ssh -i /etc/sshKey -H target --pcr 0 --pcr 7"
 
       start_all()
       controller.wait_for_unit("network.target")
@@ -171,6 +195,13 @@ pkgs.testers.runNixOSTest {
           target.succeed(f"ln -sfn {old} {path}")
           controller.succeed(f"{check} --diff /tmp/v2")
 
+      with subtest("the TPM PCRs are read in the initrd"):
+          initrd_pcrs = controller.succeed(pcrs)
+          lines = initrd_pcrs.splitlines()
+          assert [l.split()[:3] for l in lines] == [["PCR", "0", "sha256"], ["PCR", "7", "sha256"]], initrd_pcrs
+          assert all(len(l.split()[3]) == 64 for l in lines), initrd_pcrs
+          controller.fail(f"{pcrs} --bank md5")
+
       with subtest("the receiver can traverse private parent directories"):
           controller.succeed("${pkgs.acl}/bin/setfacl -b /tmp/private /tmp/private/baselines")
           controller.succeed("chmod 700 /tmp/private /tmp/private/baselines")
@@ -190,6 +221,11 @@ pkgs.testers.runNixOSTest {
           booted = target.succeed("sha256sum < /etc/initrd-checksum/checksum")
           expected = controller.succeed("sha256sum < /tmp/v2")
           assert booted == expected, "activation baseline differs from the image's"
+
+      with subtest("the booted system reports the initrd's firmware PCRs"):
+          target.wait_for_unit("sshd.service")
+          booted_pcrs = controller.succeed(pcrs)
+          assert booted_pcrs == initrd_pcrs, f"initrd:\n{initrd_pcrs}\nbooted:\n{booted_pcrs}"
 
       with subtest("the baseline is signed with the host key"):
           # A first boot activates before sshd generated its host key; any
@@ -212,8 +248,16 @@ pkgs.testers.runNixOSTest {
           controller.succeed("systemctl start --no-block luks-ssh-unlock-target.service")
           retry(lambda _: controller.execute("test -s /tmp/private/baselines/target/initrd-checksum/checksum.sig")[0] == 0)
           target.succeed("/run/current-system/luks-ssh-unlock-initrd-baseline --check-collected")
+          retry(lambda _: controller.execute("test -s /tmp/private/baselines/target/pcrs")[0] == 0)
           controller.succeed("systemctl stop luks-ssh-unlock-target.service")
           controller.succeed("cmp /tmp/private/baselines/target/initrd-checksum/checksum /tmp/v2")
+
+      with subtest("the controller collects the PCR baseline from the booted host"):
+          collected = controller.succeed("cat /tmp/private/baselines/target/pcrs")
+          assert collected == booted_pcrs, f"collected:\n{collected}\nbooted:\n{booted_pcrs}"
+          # Out of reach of the account the target pushes to.
+          assert controller.succeed("stat -c %U /tmp/private/baselines/target/pcrs").strip() == "root"
+          controller.fail("runuser -u luks-ssh-unlock-push-target -- sh -c 'echo x > /tmp/private/baselines/target/pcrs'")
 
       with subtest("the receiver rejects shell commands and symlink archives"):
           target.fail("ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/controller-known-hosts -i /etc/push-key luks-ssh-unlock-push-target@controller 'touch /tmp/escaped' </dev/null")

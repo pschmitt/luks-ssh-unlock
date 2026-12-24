@@ -233,6 +233,37 @@ pub struct GlobalOpts {
     #[arg(long, global = true, help_heading = "Initrd validation")]
     pub require_signature: bool,
 
+    /// Refuse to unlock unless the target's TPM PCRs match their baseline [env: INITRD_TPM_ENABLE]
+    #[arg(long, global = true, help_heading = "Initrd validation")]
+    pub tpm: bool,
+
+    /// TPM PCR baseline you manage yourself; implies --tpm [env: INITRD_TPM_PCR_FILE]
+    #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        help_heading = "Initrd validation"
+    )]
+    pub tpm_pcr_file: Option<String>,
+
+    /// TPM PCR indices to check, comma-separated [env: INITRD_TPM_PCRS]
+    #[arg(
+        long,
+        global = true,
+        value_name = "LIST",
+        help_heading = "Initrd validation"
+    )]
+    pub tpm_pcrs: Option<String>,
+
+    /// TPM PCR algorithm bank [env: INITRD_TPM_PCR_BANK]
+    #[arg(
+        long,
+        global = true,
+        value_name = "BANK",
+        help_heading = "Initrd validation"
+    )]
+    pub tpm_pcr_bank: Option<String>,
+
     /// TCP port that is only open once the target has booted [env: HEALTHCHECK_PORT]
     #[arg(long, global = true, value_name = "PORT", help_heading = "Healthcheck")]
     pub healthcheck_port: Option<String>,
@@ -409,6 +440,18 @@ pub struct InitrdCheck {
     /// The static measurers initrd-checksum uploads (initrd-measure-ARCH).
     pub measure_dir: Option<String>,
     pub require_signature: bool,
+    /// Expected TPM PCR baseline: `PCR <index> <bank> <hex>` lines. `None`
+    /// disables the measured-boot gate. Set by `INITRD_TPM_PCR_FILE`, or by
+    /// `INITRD_TPM_ENABLE` to the one fetched into `dir`; never by `dir`
+    /// alone.
+    pub tpm_pcr_file: Option<PathBuf>,
+    /// The baseline is collected from the booted host into `dir`, rather
+    /// than a file managed elsewhere.
+    pub tpm_pcr_fetch: bool,
+    /// PCR indices checked, in the order given.
+    pub tpm_pcrs: Vec<u32>,
+    /// Algorithm bank of the PCR baseline.
+    pub tpm_pcr_bank: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -471,6 +514,95 @@ pub fn truthy(value: &str) -> bool {
 
 fn readable(path: &Path) -> bool {
     fs::File::open(path).is_ok()
+}
+
+/// PCRs this gate can never verify: they are extended after the initrd (IMA
+/// in 10, systemd's boot phases in 11, machine ID and volume keys in 15) or
+/// belong to the DRTM, debug and application range (16-23), so a value read
+/// on the booted host never matches the one in the initrd.
+const UNUSABLE_PCRS: &[u32] = &[10, 11, 15, 16, 17, 18, 19, 20, 21, 22, 23];
+
+/// The TPM PCR indices to check, from a comma-separated list. `None` means
+/// the default: PCR 7, the Secure Boot state and the keys that verified the
+/// boot chain, which stays the same across generations. Empty entries and
+/// duplicates are dropped, order is kept.
+fn parse_pcr_list(value: Option<&str>) -> Result<Vec<u32>> {
+    let Some(value) = value else {
+        return Ok(vec![7]);
+    };
+    let mut indices = Vec::new();
+    for part in value.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let index: u32 = part
+            .parse()
+            .with_context(|| format!("INITRD_TPM_PCRS: {part:?} is not a PCR index"))?;
+        if index > 23 {
+            bail!("INITRD_TPM_PCRS: PCR {index} is out of range (0-23)");
+        }
+        if UNUSABLE_PCRS.contains(&index) {
+            bail!(
+                "INITRD_TPM_PCRS: PCR {index} is extended after the initrd, so the booted host's value never matches the initrd's"
+            );
+        }
+        if !indices.contains(&index) {
+            indices.push(index);
+        }
+    }
+    if indices.is_empty() {
+        bail!("INITRD_TPM_PCRS: no PCR indices given");
+    }
+    Ok(indices)
+}
+
+/// The PCR algorithm bank, as sysfs names it (`sha256` by default).
+fn pcr_bank(value: Option<String>) -> Result<String> {
+    let bank = value
+        .unwrap_or_else(|| "sha256".into())
+        .to_ascii_lowercase();
+    if !["sha1", "sha256", "sha384", "sha512"].contains(&bank.as_str()) {
+        bail!("INITRD_TPM_PCR_BANK: {bank:?} is not sha1, sha256, sha384 or sha512");
+    }
+    Ok(bank)
+}
+
+/// The PCR baseline of the gate, and whether it is fetched: an explicit
+/// file is used as is; `INITRD_TPM_ENABLE` alone means the one collected
+/// into `<dir>/<host>/pcrs`. Collecting needs the regular host keys pinned:
+/// a baseline from an unverified host is worth nothing.
+fn tpm_baseline(
+    enable: bool,
+    file: Option<String>,
+    dir: Option<&Path>,
+    hostname: &str,
+    host_keys_pinned: bool,
+) -> Result<(Option<PathBuf>, bool)> {
+    if let Some(file) = file {
+        return Ok((Some(PathBuf::from(file)), false));
+    }
+    if !enable {
+        return Ok((None, false));
+    }
+    let Some(dir) = dir else {
+        bail!(
+            "INITRD_TPM_ENABLE needs INITRD_CHECKSUM_DIR, where the PCR baseline is collected, or INITRD_TPM_PCR_FILE"
+        );
+    };
+    if !host_keys_pinned {
+        bail!(
+            "INITRD_TPM_ENABLE needs SSH_KNOWN_HOSTS or SSH_KNOWN_HOSTS_FILE: the PCR baseline is only collected from a booted host whose key is verified"
+        );
+    }
+    Ok((Some(tpm_pcr_path(dir, hostname)), true))
+}
+
+/// Where the PCR baseline of a fetched host is kept: next to, not in, the
+/// `initrd-checksum` directory, which is copied from the target and may belong
+/// to the account it pushes to.
+pub fn tpm_pcr_path(dir: &Path, hostname: &str) -> PathBuf {
+    dir.join(hostname).join("pcrs")
 }
 
 /// The initrd-checksum helper shipped next to this binary, else from PATH.
@@ -608,6 +740,15 @@ impl Settings {
             .filter(|d| d != "/dev/null")
             .map(PathBuf::from);
 
+        let (tpm_pcr_file, tpm_pcr_fetch) = tpm_baseline(
+            flag(opts.tpm, "INITRD_TPM_ENABLE"),
+            val(&opts.tpm_pcr_file, "INITRD_TPM_PCR_FILE"),
+            checksum_dir.as_deref(),
+            &hostname,
+            val(&opts.ssh_known_hosts, "SSH_KNOWN_HOSTS").is_some()
+                || val(&opts.ssh_known_hosts_file, "SSH_KNOWN_HOSTS_FILE").is_some(),
+        )?;
+
         let once = flag(opts.once, "RUN_ONCE");
         let force = flag(opts.force, "FORCE");
 
@@ -663,6 +804,10 @@ impl Settings {
                     opts.require_signature,
                     "INITRD_CHECKSUM_REQUIRE_SIGNATURE",
                 ),
+                tpm_pcr_file,
+                tpm_pcr_fetch,
+                tpm_pcrs: parse_pcr_list(val(&opts.tpm_pcrs, "INITRD_TPM_PCRS").as_deref())?,
+                tpm_pcr_bank: pcr_bank(val(&opts.tpm_pcr_bank, "INITRD_TPM_PCR_BANK"))?,
             },
             notify: Notifications {
                 events_file: val(&opts.events_file, "EVENTS_FILE").map(PathBuf::from),
@@ -865,5 +1010,62 @@ mod tests {
     fn dev_null_checksum_dir_is_disabled() {
         let s = resolve(&[("SSH_HOSTNAME", "h"), ("INITRD_CHECKSUM_DIR", "/dev/null")]).unwrap();
         assert!(s.initrd.dir.is_none());
+    }
+
+    #[test]
+    fn tpm_pcrs_default_and_parsed() {
+        let s = resolve(&[("SSH_HOSTNAME", "h")]).unwrap();
+        assert_eq!(s.initrd.tpm_pcrs, vec![7]);
+        assert_eq!(s.initrd.tpm_pcr_bank, "sha256");
+        assert!(s.initrd.tpm_pcr_file.is_none());
+        let s = resolve(&[
+            ("SSH_HOSTNAME", "h"),
+            ("INITRD_TPM_PCRS", "7, 0,7,2"),
+            ("INITRD_TPM_PCR_BANK", "SHA1"),
+            ("INITRD_TPM_PCR_FILE", "/var/lib/pcrs"),
+        ])
+        .unwrap();
+        assert_eq!(s.initrd.tpm_pcrs, vec![7, 0, 2]);
+        assert_eq!(s.initrd.tpm_pcr_bank, "sha1");
+        assert_eq!(
+            s.initrd.tpm_pcr_file.as_deref(),
+            Some(Path::new("/var/lib/pcrs"))
+        );
+        assert!(!s.initrd.tpm_pcr_fetch);
+        for bad in ["24", "x", ",", "11", "15", "10"] {
+            assert!(
+                resolve(&[("SSH_HOSTNAME", "h"), ("INITRD_TPM_PCRS", bad)]).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(resolve(&[("SSH_HOSTNAME", "h"), ("INITRD_TPM_PCR_BANK", "md5")]).is_err());
+    }
+
+    #[test]
+    fn tpm_gate_needs_an_explicit_enable() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_str().unwrap();
+        // A checksum directory alone must not turn the gate on.
+        let s = resolve(&[("SSH_HOSTNAME", "h"), ("INITRD_CHECKSUM_DIR", dir_str)]).unwrap();
+        assert!(s.initrd.tpm_pcr_file.is_none());
+        assert!(!s.initrd.tpm_pcr_fetch);
+        let s = resolve(&[
+            ("SSH_HOSTNAME", "h"),
+            ("INITRD_CHECKSUM_DIR", dir_str),
+            ("INITRD_TPM_ENABLE", "1"),
+            ("SSH_KNOWN_HOSTS", "h ssh-ed25519 AAAA"),
+        ])
+        .unwrap();
+        assert_eq!(s.initrd.tpm_pcr_file, Some(dir.path().join("h/pcrs")));
+        assert!(s.initrd.tpm_pcr_fetch);
+        let keys = ("SSH_KNOWN_HOSTS", "h ssh-ed25519 AAAA");
+        assert!(resolve(&[("SSH_HOSTNAME", "h"), ("INITRD_TPM_ENABLE", "1"), keys]).is_err());
+        // Nor is a baseline collected from a host nobody verifies.
+        let unpinned = [
+            ("SSH_HOSTNAME", "h"),
+            ("INITRD_CHECKSUM_DIR", dir_str),
+            ("INITRD_TPM_ENABLE", "1"),
+        ];
+        assert!(resolve(&unpinned).is_err());
     }
 }

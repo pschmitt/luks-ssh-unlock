@@ -192,6 +192,7 @@ fn daemon_state(o: Observed) -> State {
         Observed::SshFailed => State::InitrdSshFailed,
         Observed::Initrd => State::Initrd,
         Observed::ChecksumFailed => State::ChecksumFailed,
+        Observed::TpmFailed => State::TpmFailed,
         Observed::UnlockFailed => State::UnlockFailed,
         Observed::Unlocked => State::Unlocked,
         Observed::Held => State::Held,
@@ -206,6 +207,7 @@ fn state_text(state: State) -> &'static str {
         State::InitrdSshFailed => "SSH login to the initrd failed",
         State::Initrd => "waiting in the initrd",
         State::ChecksumFailed => "the initrd did not match its baseline",
+        State::TpmFailed => "the TPM PCRs did not match their baseline",
         State::UnlockFailed => "sending the passphrase failed",
         State::Unlocked => "unlocked",
         State::Held => "the target is on hold",
@@ -253,6 +255,7 @@ fn report(host: &str, outcome: &Outcome, took: Duration) -> Option<Report> {
         Observed::ChecksumFailed | Observed::UnlockFailed => {
             TargetState::Initrd("checksum verification failed".into())
         }
+        Observed::TpmFailed => TargetState::Initrd("TPM PCR verification failed".into()),
         Observed::Held => TargetState::Initrd("on hold".into()),
     };
     Some(Report {
@@ -272,6 +275,8 @@ fn report(host: &str, outcome: &Outcome, took: Duration) -> Option<Report> {
         }),
         checksum_file: checks.baseline.then(|| "(configured)".to_string()),
         signature_required: checks.signature_required,
+        tpm_pcr_file: checks.tpm_pcrs.then(|| "(configured)".to_string()),
+        tpm_failed: *state == Observed::TpmFailed,
         host_keys_pinned: checks.host_keys_pinned,
         baseline_refreshed: d.baseline_refreshed.and_then(local_time),
         uptime: d.uptime_secs.map(crate::status::format_uptime),
@@ -338,6 +343,7 @@ mod tests {
             integrity,
             host_keys_pinned: pinned,
             signature_required: false,
+            tpm_pcrs: false,
         }
     }
 

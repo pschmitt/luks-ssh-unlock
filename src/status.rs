@@ -13,6 +13,7 @@ use crate::checksum::ChecksumResult;
 use crate::ctx::Ctx;
 use crate::probe::InitrdProbe;
 use crate::settings::KnownHostsKind;
+use crate::tpm::TpmResult;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "kebab-case", tag = "state", content = "detail")]
@@ -50,6 +51,10 @@ pub struct Report {
     pub healthcheck: Option<String>,
     pub checksum_file: Option<String>,
     pub signature_required: bool,
+    pub tpm_pcr_file: Option<String>,
+    /// The TPM PCR gate, not the checksum, is why this is not unlockable.
+    #[serde(skip)]
+    pub tpm_failed: bool,
     pub host_keys_pinned: bool,
     #[serde(serialize_with = "crate::timestamp::serialize_optional")]
     pub baseline_refreshed: Option<Timestamp>,
@@ -164,6 +169,12 @@ impl Ctx {
             healthcheck,
             checksum_file: s.initrd.file.as_ref().map(|f| f.display().to_string()),
             signature_required: s.initrd.require_signature,
+            tpm_pcr_file: s
+                .initrd
+                .tpm_pcr_file
+                .as_ref()
+                .map(|f| f.display().to_string()),
+            tpm_failed: false,
             host_keys_pinned: s.has_regular_host_keys() && s.has_initrd_host_keys(),
             baseline_refreshed,
             uptime: None,
@@ -214,24 +225,55 @@ impl Ctx {
                     } else {
                         ChecksumResult::Skipped
                     };
-                    match result {
-                        ChecksumResult::Skipped => {
-                            report.unlockable = true;
-                            TargetState::Initrd(
+                    // The PCR gate runs only on a verifying probe (it uploads
+                    // the measurer, like the checksum check does), and only
+                    // where the unlock would get to it: after a checksum
+                    // that passed or is not configured.
+                    let tpm = match result {
+                        ChecksumResult::Passed | ChecksumResult::NotConfigured if verify => {
+                            self.check_tpm_pcrs()?
+                        }
+                        _ if self.s.initrd.tpm_pcr_file.is_some() => TpmResult::Skipped,
+                        _ => TpmResult::NotConfigured,
+                    };
+                    if let TpmResult::Failed(reason) = &tpm {
+                        note(Severity::Error, reason.clone());
+                        report.tpm_failed = true;
+                        TargetState::Initrd(format!("refusing to unlock: {reason}"))
+                    } else {
+                        match result {
+                            ChecksumResult::Skipped => {
+                                report.unlockable = true;
+                                TargetState::Initrd(
                                 "waiting for its passphrase (checksum is verified before unlocking)".into(),
                             )
-                        }
-                        ChecksumResult::Passed => {
-                            report.unlockable = true;
-                            TargetState::Initrd("checksum and signature verified".into())
-                        }
-                        ChecksumResult::NotConfigured => {
-                            report.unlockable = true;
-                            TargetState::Initrd("waiting for its passphrase (not verified)".into())
-                        }
-                        ChecksumResult::Failed(reason) => {
-                            note(Severity::Error, reason.clone());
-                            TargetState::Initrd(format!("refusing to unlock: {reason}"))
+                            }
+                            ChecksumResult::Passed => {
+                                report.unlockable = true;
+                                TargetState::Initrd(
+                                    if tpm == TpmResult::Passed {
+                                        "checksum, signature and TPM PCRs verified"
+                                    } else {
+                                        "checksum and signature verified"
+                                    }
+                                    .into(),
+                                )
+                            }
+                            ChecksumResult::NotConfigured => {
+                                report.unlockable = true;
+                                TargetState::Initrd(
+                                    if tpm == TpmResult::Passed {
+                                        "waiting for its passphrase (TPM PCRs verified, initrd not)"
+                                    } else {
+                                        "waiting for its passphrase (not verified)"
+                                    }
+                                    .into(),
+                                )
+                            }
+                            ChecksumResult::Failed(reason) => {
+                                note(Severity::Error, reason.clone());
+                                TargetState::Initrd(format!("refusing to unlock: {reason}"))
+                            }
                         }
                     }
                 }
@@ -322,6 +364,15 @@ pub fn print_text(r: &Report) {
         } else {
             "optional"
         },
+    );
+    row(
+        "TPM PCR check",
+        if r.tpm_pcr_file.is_some() {
+            c.green
+        } else {
+            c.yellow
+        },
+        r.tpm_pcr_file.as_deref().unwrap_or("not configured"),
     );
     row(
         "Host-key checks",

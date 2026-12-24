@@ -335,6 +335,7 @@ mod tests {
                 integrity: Integrity::Verified,
                 host_keys_pinned: true,
                 signature_required: false,
+                tpm_pcrs: false,
             },
             details: None,
         }

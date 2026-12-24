@@ -505,6 +505,99 @@ fn force_skips_the_checksum_gate() {
     );
 }
 
+// ------------------------------------------------------------ TPM PCR gate
+
+/// A stand-in for `initrd-checksum pcrs`: prints `current-pcrs`, or fails
+/// without it.
+fn install_pcr_script(fx: &Fixture) -> String {
+    let d = fx.path().display();
+    let script = fx.write(
+        "initrd-checksum",
+        0o700,
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > '{d}/state/checksum-argv'
+[ "$1" = pcrs ] || {{ echo "ERR unexpected action $1" >&2; exit 2; }}
+[ -e '{d}/current-pcrs' ] || {{ echo "ERR no TPM" >&2; exit 1; }}
+cat '{d}/current-pcrs'
+"#
+        ),
+    );
+    script.display().to_string()
+}
+
+#[test]
+fn the_pcr_gate_unlocks_only_with_matching_pcrs() {
+    for (current, matches) in [
+        (Some("PCR 7 sha256 aa\n"), true),
+        (Some("PCR 7 sha256 bb\n"), false),
+        (Some("garbage\n"), false),
+        (None, false),
+    ] {
+        let fx = Fixture::new();
+        let script = install_pcr_script(&fx);
+        let baseline = fx.write("pcrs", 0o600, "PCR 7 sha256 aa\n");
+        if let Some(current) = current {
+            fx.write("current-pcrs", 0o600, current);
+        }
+        let run = fx.run_once(&[
+            ("INITRD_CHECKSUM_SCRIPT", &script),
+            ("INITRD_TPM_PCR_FILE", baseline.to_str().unwrap()),
+        ]);
+        if matches {
+            assert_unlocked(&fx, &run);
+        } else {
+            assert_refused(&fx, &run);
+            assert_eq!(fx.events(), ["warning"]);
+        }
+    }
+}
+
+#[test]
+fn pcrs_are_collected_with_the_regular_host_keys() {
+    let fx = Fixture::new();
+    let script = install_pcr_script(&fx);
+    fx.set_booted(true);
+    let healthcheck = format!("test -e {}", fx.booted_flag().display());
+    let dir = fx.path().join("baselines");
+    let pcrs = dir.join("127.0.0.1/pcrs");
+    // The fixture's one sshd is the booted system here; the initrd is pinned
+    // to another key.
+    let regular = fx.write("booted_known_hosts", 0o600, &fx.initrd.known_hosts_line());
+    let initrd_line = format!("[127.0.0.1]:{} {}", fx.initrd.port, fx.regular_host_key);
+    let env = [
+        ("INITRD_CHECKSUM_SCRIPT", script.as_str()),
+        ("INITRD_CHECKSUM_DIR", dir.to_str().unwrap()),
+        ("INITRD_TPM_ENABLE", "1"),
+        ("SSH_KNOWN_HOSTS_FILE", regular.to_str().unwrap()),
+        ("SSH_INITRD_KNOWN_HOSTS", initrd_line.as_str()),
+        ("HEALTHCHECK_REMOTE_CMD", healthcheck.as_str()),
+    ];
+
+    // A failed read is reported and leaves no baseline.
+    let run = fx.run_once(&env);
+    assert_eq!(run.code, Some(0), "{}", why(&run, &fx));
+    assert!(run.stderr.contains("Cannot collect"), "{}", why(&run, &fx));
+    assert!(!pcrs.exists());
+
+    fx.write("current-pcrs", 0o600, "PCR 7 sha256 aa\n");
+    let mut forced = env.to_vec();
+    forced.push(("FORCE", "1"));
+    fx.run_once(&forced);
+    assert!(!pcrs.exists(), "collected without verifying the host");
+
+    let run = fx.run_once(&env);
+    assert_eq!(run.code, Some(0), "{}", why(&run, &fx));
+    assert_eq!(std::fs::read_to_string(&pcrs).unwrap(), "PCR 7 sha256 aa\n");
+    let argv = checksum_argv(&fx);
+    assert!(
+        argv.windows(2)
+            .any(|w| w[0] == "--known-hosts-file" && w[1] == regular.to_str().unwrap()),
+        "{argv:?}"
+    );
+    assert!(!argv.contains(&"--insecure-ssh".to_string()), "{argv:?}");
+}
+
 /// A signed baseline: the booted target signs its baseline with its regular
 /// host key; the unlocker verifies it against the regular known_hosts.
 fn signed_setup(fx: &Fixture) -> (String, std::path::PathBuf, String) {

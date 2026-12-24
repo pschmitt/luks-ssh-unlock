@@ -21,7 +21,11 @@ next one starts after `SLEEP_INTERVAL`.
    compare the running initrd with the baseline using the `initrd-checksum`
    helper. A missing baseline, a bad signature or a difference refuses the
    unlock.
-5. **Unlock.** Send the passphrase with the configured method.
+5. **Measured boot.** With the TPM gate enabled, read the running PCRs
+   through the same uploaded measurer and compare them with the baseline
+   collected from the booted host. A missing baseline or a differing PCR
+   refuses the unlock. See [measured boot](#measured-boot-tpm-pcrs).
+6. **Unlock.** Send the passphrase with the configured method.
 
 With `--ipv4` or `--ipv6`, the target is resolved once per check (through the
 jumphost, if there is one) and SSH connects to that address while verifying
@@ -75,6 +79,58 @@ clean initrd, for example by running it against a pristine copy. The kernel
 and its command line are not measured either. The check makes tampering with
 the initrd's files visible; it is not an attestation. Measured boot with a
 TPM is the tool for that.
+
+## Measured boot (TPM PCRs)
+
+With `initrdCheck.tpm.enable` (`INITRD_TPM_ENABLE`), the unlock also
+requires the target's TPM PCRs to match a baseline. The firmware extends
+the PCRs while booting, so they cover what the file checksum cannot see:
+the firmware, its settings and the Secure Boot state. With
+[Lanzaboote](https://github.com/nix-community/lanzaboote) and Secure Boot,
+PCR 7 changes when Secure Boot is turned off or the boot chain is signed
+with other keys.
+
+The PCRs of a boot can only be read once it has happened, so the baseline
+is the previous boot's: the first time the unlocker sees the host booted
+after a reboot (or when there is no baseline yet), it reads the PCRs over
+SSH with the uploaded measurer, from
+`/sys/class/tpm/tpm0/pcr-<bank>/<index>`, and writes them to
+`<dir>/<hostname>/pcrs`. That connection is verified against the regular
+host keys, which must be configured. A failed read is retried every five
+minutes while the host stays up. Until a baseline exists, unlocks are
+refused. The target needs a TPM 2.0, its kernel driver (`tpm_crb` or
+`tpm_tis`) in the initrd, and Linux 5.12 or later; no `tpm2-tools`.
+
+Only PCRs that stay the same from one boot to the next work:
+
+- **7** (Secure Boot state and the keys that verified the boot chain), the
+  default. With Secure Boot off, it only records that Secure Boot is off:
+  a replaced boot loader or kernel leaves it unchanged, so the gate then
+  only notices Secure Boot being turned on or its keys changing. Enable
+  Secure Boot (Lanzaboote) for PCR 7 to mean something.
+- **0-3** (firmware code, settings, option ROMs): they change with a
+  firmware update or a changed setting, and the next unlock is refused.
+- **4, 8, 9** (boot loader, kernel, initrd, command line): with plain
+  systemd-boot, PCR 4 changes with every kernel or boot loader update and
+  PCR 9 (initrd, command line) with every generation; with Lanzaboote, the
+  stub carries the initrd's hash, so PCR 4 changes with every generation
+  too. A reboot after such a change is refused. Use them only with a
+  pinned boot chain.
+- **10, 11, 15-23** are extended after the initrd (IMA, systemd's boot
+  phases, the machine ID), so the booted host's values never match the
+  initrd's. They are rejected.
+
+After a legitimate change (a firmware update, new Secure Boot keys), unlock
+once with `--force` after checking the target; the running unlocker then
+refreshes the baseline when it sees the host booted. A process that is itself
+forced never collects one, as it does not verify host keys. Like the
+checksum baseline, it trusts what the booted host reports.
+
+This is a PCR *value* check, not attestation: nothing proves the values
+came from this machine's TPM rather than its sysfs, so a target whose
+kernel was replaced can still lie about them — the same limitation as the
+file checksum, one layer earlier. A TPM quote, verified against the TPM's
+endorsement key, is the tool that closes that hole.
 
 ## What is logged and sent
 

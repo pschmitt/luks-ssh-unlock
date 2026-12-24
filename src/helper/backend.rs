@@ -147,6 +147,9 @@ impl SystemBackend {
         s.once = true;
         s.debug = false;
         s.notify = Notifications::default();
+        // The helper never collects baselines; the PCR baseline (resolved
+        // from the fetch directory by the settings) is only read.
+        s.initrd.tpm_pcr_fetch = false;
         s.initrd.dir = None;
         s.initrd.script = script.clone().unwrap_or_default();
         s.tmpdir = self.scratch.clone();
@@ -277,6 +280,13 @@ impl SystemBackend {
         }
 
         // A forced unlock runs neither the check nor anything it needs.
+        if !force && let Some(pcr_baseline) = &s.initrd.tpm_pcr_file {
+            refuse(
+                "INITRD_TPM_PCR_FILE",
+                pcr_baseline,
+                v.optional_file(pcr_baseline).map(drop),
+            )?;
+        }
         if !force && let Some(baseline) = &s.initrd.file {
             refuse(
                 "INITRD_CHECKSUM_FILE",
@@ -291,6 +301,10 @@ impl SystemBackend {
                 signature,
                 v.optional_file(signature).map(drop),
             )?;
+            self.command("ssh-keygen")?;
+        }
+        // Either gate runs the script and uploads the measurer.
+        if !force && (s.initrd.file.is_some() || s.initrd.tpm_pcr_file.is_some()) {
             let script = script.ok_or(Failure::Config)?;
             refuse(
                 "INITRD_CHECKSUM_SCRIPT",
@@ -301,7 +315,6 @@ impl SystemBackend {
                 let dir = Path::new(dir);
                 refuse("INITRD_CHECKSUM_MEASURE_DIR", dir, v.tree(dir))?;
             }
-            self.command("ssh-keygen")?;
         }
         Ok(())
     }
@@ -324,7 +337,12 @@ impl Backend for SystemBackend {
         let Prepared { mut ctx, _copy } = self.prepare(config, Mode::Status, false, false)?;
         let baseline = ctx.s.initrd.file.is_some();
         let report = ctx.status(true).map_err(|e| failure_of(&e))?;
-        let (state, integrity) = from_report(&report.state, report.unlockable, baseline);
+        let (state, integrity) = from_report(
+            &report.state,
+            report.unlockable,
+            baseline,
+            report.tpm_failed,
+        );
         Ok(Outcome::Probe {
             state,
             unlockable: report.unlockable,
@@ -333,6 +351,7 @@ impl Backend for SystemBackend {
                 integrity,
                 host_keys_pinned: report.host_keys_pinned,
                 signature_required: report.signature_required,
+                tpm_pcrs: ctx.s.initrd.tpm_pcr_file.is_some(),
             },
             details: Some(details(&ctx.s, &report)),
         })
@@ -342,7 +361,15 @@ impl Backend for SystemBackend {
         let Prepared { mut ctx, _copy } = self.prepare(config, Mode::Run, force, true)?;
         let baseline = ctx.s.initrd.file.is_some();
         let pinned = ctx.s.has_initrd_host_keys();
-        if !force && !(baseline && pinned) {
+        // A configured PCR gate makes the unlock unverified without it too:
+        // a baseline that is missing or unreadable must not be skipped.
+        let tpm_ok = ctx
+            .s
+            .initrd
+            .tpm_pcr_file
+            .as_ref()
+            .is_none_or(|p| p.is_file());
+        if !force && !(baseline && pinned && tpm_ok) {
             return Err(Failure::Unverified);
         }
         ctx.load_passphrase().map_err(|_| Failure::Passphrase)?;
@@ -356,6 +383,7 @@ impl Backend for SystemBackend {
                 integrity: unlock_integrity(state, force, baseline),
                 host_keys_pinned: !force && ctx.s.has_regular_host_keys() && pinned,
                 signature_required: !force && ctx.s.initrd.require_signature,
+                tpm_pcrs: !force && ctx.s.initrd.tpm_pcr_file.is_some(),
             },
         })
     }
@@ -441,6 +469,7 @@ fn observed(state: State) -> Observed {
         State::InitrdSshFailed => Observed::SshFailed,
         State::Initrd => Observed::Initrd,
         State::ChecksumFailed => Observed::ChecksumFailed,
+        State::TpmFailed => Observed::TpmFailed,
         State::UnlockFailed => Observed::UnlockFailed,
         State::Unlocked => Observed::Unlocked,
         State::Held => Observed::Held,
@@ -449,9 +478,15 @@ fn observed(state: State) -> Observed {
 
 /// What a probe saw, from the structured part of the report only (its detail
 /// strings are never looked at).
-fn from_report(state: &TargetState, unlockable: bool, baseline: bool) -> (Observed, Integrity) {
+fn from_report(
+    state: &TargetState,
+    unlockable: bool,
+    baseline: bool,
+    tpm_failed: bool,
+) -> (Observed, Integrity) {
     match state {
         TargetState::Unlocked(_) => (Observed::Booted, Integrity::NotApplicable),
+        TargetState::Initrd(_) if tpm_failed => (Observed::TpmFailed, Integrity::Failed),
         TargetState::Initrd(_) if !unlockable => (Observed::ChecksumFailed, Integrity::Failed),
         TargetState::Initrd(_) if baseline => (Observed::Initrd, Integrity::Verified),
         TargetState::Initrd(_) => (Observed::Initrd, Integrity::NotConfigured),
@@ -466,7 +501,7 @@ fn from_report(state: &TargetState, unlockable: bool, baseline: bool) -> (Observ
 fn unlock_integrity(state: State, forced: bool, baseline: bool) -> Integrity {
     match state {
         _ if forced => Integrity::NotApplicable,
-        State::ChecksumFailed => Integrity::Failed,
+        State::ChecksumFailed | State::TpmFailed => Integrity::Failed,
         State::Initrd | State::UnlockFailed | State::Unlocked if baseline => Integrity::Verified,
         State::Initrd | State::UnlockFailed | State::Unlocked => Integrity::NotConfigured,
         State::Booted
@@ -665,7 +700,7 @@ mod tests {
         ];
         for (state, unlockable, baseline, observed, integrity) in cases {
             assert_eq!(
-                from_report(&state, unlockable, baseline),
+                from_report(&state, unlockable, baseline, false),
                 (observed, integrity)
             );
         }
@@ -725,6 +760,10 @@ mod tests {
             Integrity::Failed
         );
         assert_eq!(
+            unlock_integrity(State::TpmFailed, false, true),
+            Integrity::Failed
+        );
+        assert_eq!(
             unlock_integrity(State::NotInitrd, false, true),
             Integrity::NotApplicable
         );
@@ -751,6 +790,7 @@ mod tests {
             (State::InitrdSshFailed, Observed::SshFailed),
             (State::Initrd, Observed::Initrd),
             (State::ChecksumFailed, Observed::ChecksumFailed),
+            (State::TpmFailed, Observed::TpmFailed),
             (State::UnlockFailed, Observed::UnlockFailed),
             (State::Unlocked, Observed::Unlocked),
         ] {
@@ -800,6 +840,9 @@ if [ -e @SCENE@/checksum-fails ]; then
   read -r pw < @KEYS@/passphrase
   printf '+++ new\n--- old\n+changed\n-gone\nERR %s @OUTPUT@\n' "$pw"
   exit 1
+fi
+if [ "$1" = pcrs ]; then
+  if [ -e @SCENE@/pcrs-differ ]; then printf 'PCR 7 sha256 bb\n'; else printf 'PCR 7 sha256 aa\n'; fi
 fi
 exit 0
 "#;
@@ -1314,6 +1357,54 @@ exit 0
         assert_eq!(scene.run(PROBE).first()["status"], "ok");
         scene.chmod("keys/ssh_key", 0o666);
         assert_eq!(scene.run(PROBE).code(), "untrusted_config");
+    }
+
+    fn pcr_gate(scene: &Scene, drop: &[&str]) {
+        scene.put("keys/pcrs", "PCR 7 sha256 aa\n", 0o644);
+        let file = scene.p("keys/pcrs").display().to_string();
+        scene.config(drop, &[format!("INITRD_TPM_PCR_FILE={file}")]);
+    }
+
+    #[test]
+    fn the_pcr_gate_decides_after_the_checksum() {
+        let scene = Scene::new();
+        pcr_gate(&scene, &[]);
+        let run = scene.run(PROBE);
+        assert_eq!(run.first()["data"]["unlockable"], true, "{}", run.raw);
+        assert_eq!(run.first()["data"]["checks"]["tpm_pcrs"], true);
+        let run = scene.run(UNLOCK);
+        assert_eq!(run.first()["data"]["unlocked"], true, "{}", run.raw);
+
+        // One scene at a time: each holds the lock.
+        drop(scene);
+        let scene = Scene::new();
+        pcr_gate(&scene, &[]);
+        scene.mark("pcrs-differ");
+        let run = scene.run(PROBE);
+        assert_eq!(run.first()["data"]["state"], "tpm-failed", "{}", run.raw);
+        assert_eq!(run.first()["data"]["unlockable"], false);
+        let run = scene.run(UNLOCK);
+        assert_eq!(run.first()["data"]["state"], "tpm-failed", "{}", run.raw);
+        assert_eq!(run.first()["data"]["unlocked"], false);
+        assert!(scene.log("ssh.stdin").is_none_or(|s| s.is_empty()));
+    }
+
+    #[test]
+    fn the_pcr_gate_alone_vets_the_script_it_runs() {
+        type Mutation = fn(&Scene);
+        let cases: [(&str, Mutation); 2] = [
+            ("script", |s| s.chmod("lib/initrd-checksum", 0o666)),
+            ("PCR baseline", |s| s.chmod("keys/pcrs", 0o666)),
+        ];
+        for (name, mutate) in cases {
+            let scene = Scene::new();
+            pcr_gate(&scene, &["INITRD_CHECKSUM_FILE"]);
+            assert_eq!(scene.run(PROBE).first()["status"], "ok", "{name}");
+            let _ = fs::remove_file(scene.p("log/checksum.argv"));
+            mutate(&scene);
+            assert_eq!(scene.run(PROBE).code(), "untrusted_config", "{name}");
+            assert!(scene.log("checksum.argv").is_none(), "{name}");
+        }
     }
 
     fn require_signature(scene: &Scene) {

@@ -569,6 +569,14 @@ in
                 ${optionalString initrdCheck.requireSignature ''
                   INITRD_CHECKSUM_REQUIRE_SIGNATURE=1
                 ''}
+                ${optionalString initrdCheck.tpm.enable ''
+                  INITRD_TPM_ENABLE=1
+                  ${optionalString (initrdCheck.tpm.file != null) ''
+                    INITRD_TPM_PCR_FILE=${toString initrdCheck.tpm.file}
+                  ''}
+                  INITRD_TPM_PCRS=${concatStringsSep "," (map toString initrdCheck.tpm.pcrs)}
+                  INITRD_TPM_PCR_BANK=${initrdCheck.tpm.bank}
+                ''}
               ''}
 
               ${optionalString (eventsFile != null) ''
@@ -816,6 +824,37 @@ in
         attempt is silently skipped forever ("file not readable"). Set initrdCheck.dir
         to the directory checksum snapshots should be cached under (a per-hostname
         subdirectory is created automatically).
+      '';
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion = !(instance.initrdCheck.tpm.enable && !instance.initrdCheck.enable);
+      message = "services.luks-ssh-unlocker.instances.${name} sets initrdCheck.tpm.enable without initrdCheck.enable: the TPM gate would silently be off";
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion =
+        !(
+          instance.initrdCheck.tpm.enable
+          && instance.initrdCheck.tpm.file == null
+          && instance.sshKnownHosts == ""
+          && instance.sshKnownHostsFile == null
+        );
+      message = "services.luks-ssh-unlocker.instances.${name} sets initrdCheck.tpm.enable without sshKnownHosts or sshKnownHostsFile: the PCR baseline is only collected from a booted host whose key is verified";
+    }) cfg.instances)
+    ++ (mapAttrsToList (name: instance: {
+      assertion =
+        !(
+          instance.initrdCheck.enable
+          && instance.initrdCheck.tpm.enable
+          && instance.initrdCheck.tpm.file == null
+          && instance.initrdCheck.dir == null
+        );
+      message = ''
+        services.luks-ssh-unlocker.instances.${name} sets initrdCheck.tpm.enable
+        without initrdCheck.tpm.file or initrdCheck.dir. The PCR baseline is
+        collected from the booted host into the checksum directory, which
+        needs INITRD_CHECKSUM_DIR (via initrdCheck.dir); without either,
+        the unlocker refuses to start. Set initrdCheck.dir, or
+        initrdCheck.tpm.file to a baseline you manage yourself.
       '';
     }) cfg.instances)
     ++ (mapAttrsToList (name: instance: {
@@ -1321,6 +1360,67 @@ in
                       signed baseline actually exists) and a fresh baseline has been
                       fetched into `dir`.
                     '';
+                  };
+                  tpm = mkOption {
+                    type = types.submodule {
+                      options = {
+                        enable = mkEnableOption ''
+                          measured-boot gate (INITRD_TPM_ENABLE): refuse to unlock
+                          unless the target's TPM PCRs match the baseline collected
+                          from the booted host. The unlocker reads the PCRs once per
+                          boot it sees and writes them to
+                          `''${dir}/''${hostname}/pcrs`; until then,
+                          unlocks are refused. Needs `sshKnownHosts` (or
+                          `sshKnownHostsFile`) for the booted host, a TPM 2.0 with
+                          its kernel driver in the initrd and Linux 5.12 or later.
+                          Lanzaboote / Secure Boot makes PCR 7 meaningful. This is a PCR value
+                          check, not a TPM quote
+                        '';
+                        file = mkOption {
+                          type = nullPathOrStr;
+                          default = null;
+                          description = ''
+                            PCR baseline file (INITRD_TPM_PCR_FILE). Defaults to
+                            `''${dir}/''${hostname}/pcrs`, where
+                            the fetch writes it, so this does not need to be set
+                            when `dir` is used.
+                          '';
+                        };
+                        pcrs = mkOption {
+                          # 10, 11 and 15-23 are extended after the initrd, so the
+                          # booted host's values never match it.
+                          type = types.listOf (types.addCheck (types.ints.between 0 14) (i: i != 10 && i != 11));
+                          default = [ 7 ];
+                          description = ''
+                            PCR indices to check (INITRD_TPM_PCRS). The baseline
+                            comes from the previous boot, so only PCRs that stay the
+                            same from boot to boot belong here: 7 (Secure Boot state
+                            and the keys that verified the boot chain) and, if you
+                            accept a refused unlock after every firmware update or
+                            setting change, 0-3. With Secure Boot off, PCR 7 does
+                            not cover the boot loader or kernel. PCR 4 measures the
+                            boot loader and kernel (with Lanzaboote, every
+                            generation's stub) and 9 the initrd and command line:
+                            they change with kernel updates or every generation, so
+                            the reboot after one is refused.
+                            10, 11 and 15 are extended after the initrd and are
+                            rejected.
+                          '';
+                        };
+                        bank = mkOption {
+                          type = types.enum [
+                            "sha1"
+                            "sha256"
+                            "sha384"
+                            "sha512"
+                          ];
+                          default = "sha256";
+                          description = "Algorithm bank of the PCRs (INITRD_TPM_PCR_BANK).";
+                        };
+                      };
+                    };
+                    default = { };
+                    description = "Measured-boot (TPM PCR) validation settings.";
                   };
                 };
               };
