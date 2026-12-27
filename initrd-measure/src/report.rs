@@ -63,6 +63,9 @@ const IGNORED: &[&[u8]] = &[
     b"sysroot",
     // systemd-resolved links it to its stub in /run at runtime
     b"etc/resolv.conf",
+    // fontconfig's cache, written at runtime when Plymouth draws the
+    // passphrase prompt
+    b"var/cache/fontconfig/",
     // early AMD/Intel microcode blob living in concatenated initrd payload
     b"kernel/x86/microcode/AuthenticAMD.bin",
     b"kernel/x86/microcode/GenuineIntel.bin",
@@ -204,6 +207,8 @@ mod tests {
             assert!(ignored(b"etc/wpa_supplicant/x.conf", format));
             assert!(ignored(b".initrd-secrets/anything", format));
             assert!(ignored(b"etc/secrets/key.sops.yaml", format));
+            assert!(ignored(b"var/cache/fontconfig/CACHEDIR.TAG", format));
+            assert!(!ignored(b"var/cache/other", format));
             assert!(!ignored(b"etc/passwd", format));
         }
         assert!(ignored(b"etc/machine-id2", Format::V1));

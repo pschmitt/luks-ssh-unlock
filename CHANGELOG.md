@@ -34,6 +34,10 @@ options and the container interface are compatible.
 - The dashboard opens a target's console or desktop only when asked (`o`, or
   Enter in its pane), no longer as soon as the target is selected.
   `--auto-open-consoles` or `tui.autoOpenConsoles` brings that back.
+- The initrd check ignores fontconfig's cache (`var/cache/fontconfig/`),
+  which Plymouth writes in the running initrd, so a host that shows a
+  graphical passphrase prompt is no longer refused with a few changed
+  entries.
 - Optional measured-boot gate: `initrdCheck.tpm.enable` (`INITRD_TPM_ENABLE`,
   or `INITRD_TPM_PCR_FILE` for a baseline you manage) refuses to unlock
   unless the target's TPM PCRs match the ones collected from the booted host
