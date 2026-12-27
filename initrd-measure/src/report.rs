@@ -298,9 +298,11 @@ mod tests {
             assert_eq!(&escaped, rule, "{:?}", String::from_utf8_lossy(rule));
         }
         // The infix could otherwise straddle an escape like `\x0a`.
-        assert!(!IGNORED_INFIX
-            .iter()
-            .any(|b| *b == b'x' || *b == b'\\' || b.is_ascii_hexdigit()));
+        assert!(
+            !IGNORED_INFIX
+                .iter()
+                .any(|b| *b == b'x' || *b == b'\\' || b.is_ascii_hexdigit())
+        );
     }
 
     #[test]
