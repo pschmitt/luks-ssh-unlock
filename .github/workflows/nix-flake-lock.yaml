@@ -9,3 +9,7 @@ permissions:
 jobs:
   update:
     uses: pschmitt/ci-workflows/.github/workflows/nix-flake-lock.yaml@main
+    # As the GitHub App, so that the checks of the pull request start without an approval.
+    secrets:
+      app_id: ${{ secrets.CI_APP_ID }}
+      app_private_key: ${{ secrets.CI_APP_PRIVATE_KEY }}
