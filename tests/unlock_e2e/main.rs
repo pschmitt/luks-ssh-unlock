@@ -810,3 +810,149 @@ fn jumphost_with_an_unpinned_host_key_is_refused() {
         "authenticated to a jumphost whose host key is not pinned"
     );
 }
+
+/// A one-thread HTTP server that records the JSON bodies POSTed to it.
+fn webhook_sink() -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = bodies.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; len];
+            if reader.read_exact(&mut body).is_ok()
+                && let Ok(v) = serde_json::from_slice(&body)
+            {
+                sink.lock().unwrap().push(v);
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    (url, bodies)
+}
+
+#[test]
+fn an_approved_refusal_unlocks_once() {
+    let fx = Fixture::new();
+    let script = install_checksum_script(&fx);
+    fx.write("current-initrd", 0o600, "initrd-v2-changed");
+    let baseline = fx.write("baseline", 0o600, "initrd-v1");
+    let approvals = fx.path().join("approvals").display().to_string();
+    let (url, bodies) = webhook_sink();
+    let env = [
+        ("INITRD_CHECKSUM_SCRIPT", script.as_str()),
+        ("INITRD_CHECKSUM_FILE", baseline.to_str().unwrap()),
+        ("APPROVALS_ENABLE", "1"),
+        ("APPROVALS_DIR", approvals.as_str()),
+        ("WEBHOOK_URL", url.as_str()),
+    ];
+
+    // Refused, and the refusal waits for an approval.
+    let run = fx.run_once(&env);
+    assert_refused(&fx, &run);
+    let listed = fx.run_args(&env, &["approvals", "--json"]);
+    let pending: serde_json::Value = serde_json::from_str(&listed.stdout).unwrap();
+    let id = pending[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(pending[0]["target"], "127.0.0.1");
+    assert_eq!(pending[0]["initrd"]["changed"], 2);
+    assert!(
+        run.stderr.contains(&format!("approve 127.0.0.1 {id}")),
+        "{}",
+        why(&run, &fx)
+    );
+
+    // The webhook got the refusal with what differs and how to approve it.
+    let hook = bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|b| b.get("refusal").is_some())
+        .cloned()
+        .expect("no refusal reached the webhook");
+    assert_eq!(hook["refusal"]["id"], id.as_str());
+    assert_eq!(hook["event"], "warning");
+    assert_eq!(hook["target"], "127.0.0.1");
+    assert!(
+        hook["refusal"]["initrd"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "+current-entry")
+    );
+
+    // A wrong id is not accepted and changes nothing.
+    let wrong = fx.run_args(&env, &["approve", "127.0.0.1", "0123456789abcdef"]);
+    assert_eq!(wrong.code, Some(3), "{}", why(&wrong, &fx));
+    assert_refused(&fx, &fx.run_once(&env));
+
+    // The shown id is approved once.
+    let ok = fx.run_args(&env, &["approve", "127.0.0.1", &id, "--by", "phone"]);
+    assert_eq!(ok.code, Some(0), "{}", why(&ok, &fx));
+    let run = fx.run_once(&env);
+    assert_eq!(run.code, Some(0), "{}", why(&run, &fx));
+    assert_eq!(fx.attempts(), ["ok"], "{}", why(&run, &fx));
+    assert!(fx.unlocked());
+    assert!(
+        run.stderr.contains("Approved by phone"),
+        "{}",
+        why(&run, &fx)
+    );
+    assert_eq!(
+        fx.events(),
+        ["warning", "warning", "warning", "success"],
+        "{}",
+        why(&run, &fx)
+    );
+    let success = bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|b| b["event"] == "success")
+        .cloned()
+        .expect("no success reached the webhook");
+    assert_eq!(success["approval"]["by"], "phone");
+    // The approval was used up.
+    assert!(
+        !std::path::Path::new(&approvals)
+            .join("127.0.0.1.approved.json")
+            .exists()
+    );
+    let listed = fx.run_args(&env, &["approvals", "--json"]);
+    assert_eq!(listed.stdout.trim(), "[]");
+}
+
+#[test]
+fn approvals_are_off_unless_enabled() {
+    let fx = Fixture::new();
+    let script = install_checksum_script(&fx);
+    fx.write("current-initrd", 0o600, "initrd-v2-changed");
+    let baseline = fx.write("baseline", 0o600, "initrd-v1");
+    let approvals = fx.path().join("approvals").display().to_string();
+    let env = [
+        ("INITRD_CHECKSUM_SCRIPT", script.as_str()),
+        ("INITRD_CHECKSUM_FILE", baseline.to_str().unwrap()),
+        ("APPROVALS_DIR", approvals.as_str()),
+    ];
+    let run = fx.run_once(&env);
+    assert_refused(&fx, &run);
+    assert!(!run.stderr.contains("approve"), "{}", why(&run, &fx));
+    let listed = fx.run_args(&env, &["approvals", "--json"]);
+    assert_eq!(listed.stdout.trim(), "[]");
+}

@@ -56,6 +56,14 @@ bumps reuse them from the cache.
   | `luks-ssh-unlock-<name> logs` | Follow the service's journal |
   | `luks-ssh-unlock-<name> start`, `stop` | Control the service |
 
+- `instances.<name>.approvals.enable` lets a refused unlock be
+  [approved](how-it-works.md#approving-a-refused-unlock) once. Approvals
+  live in `approvals.dir`; `approvals.group` may write them. With
+  `approvals.ssh.enable`, the account `approvals.ssh.user` (keys in
+  `approvals.ssh.authorizedKeys`) can run only `approve TARGET ID [BY]` and
+  `approvals`, for example from Home Assistant.
+- `instances.<name>.notifications.webhook.urlFile` names a file with a URL
+  every event is POSTed to as JSON (needs `notifications.enable`).
 - `holdsDir` (default `/var/lib/luks-ssh-unlock/holds`) is where
   [holds](usage.md#holds) live. The module only creates the directory (a
   `systemd.tmpfiles` `d` rule, root-owned, mode 0755, which never touches its

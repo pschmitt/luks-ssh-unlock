@@ -86,10 +86,20 @@ The jumphost's host key is checked against both known_hosts sets.
 | `HOLDS_DIR` | `--holds-dir` | `/var/lib/luks-ssh-unlock/holds` | Directory of the per-target [holds](usage.md#holds). The privileged helper ignores it and uses its own (`helper serve --holds-dir`, set by the NixOS module). |
 | `TARGET_NAME` | `--target-name` | | Instance name the target can be held under, besides its SSH host name. The NixOS module sets it. |
 
+## Approvals
+
+| Variable | Flag | Default | Description |
+| --- | --- | --- | --- |
+| `APPROVALS_ENABLE` | `--approvals` | off | Let an operator [approve a refused unlock](how-it-works.md#approving-a-refused-unlock) once. |
+| `APPROVALS_DIR` | `--approvals-dir` | `/var/lib/luks-ssh-unlock/approvals` | Where refusals wait for an approval. |
+| `APPROVAL_TTL` | `--approval-ttl` | `900` | Seconds a refusal can be approved after it was last seen, and an approval stays valid (60 to 86400). |
+
 ## Notifications
 
 | Variable | Flag | Default | Description |
 | --- | --- | --- | --- |
+| `WEBHOOK_URL` | `--webhook-url` | | POST every event as JSON to this URL. |
+| `WEBHOOK_URL_FILE` | `--webhook-url-file` | | Read the webhook URL from this file at each event (for a secret URL). |
 | `APPRISE_URL` | `--apprise-url`, `-a` | | Apprise API endpoint. |
 | `APPRISE_TAG` | `--apprise-tag` | | Apprise tag. |
 | `APPRISE_TITLE` | `--apprise-title` | | Title, with placeholders. |

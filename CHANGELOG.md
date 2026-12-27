@@ -23,6 +23,18 @@ options and the container interface are compatible.
 
 ### New
 
+- Approvals: with `APPROVALS_ENABLE` (NixOS: `instances.<name>.approvals.enable`),
+  a refusal because the initrd or the TPM PCRs differ from their baseline gets
+  an id, and `luks-ssh-unlock approve TARGET ID` lets the next check unlock
+  once if it sees exactly the same differences. `luks-ssh-unlock approvals`
+  lists what waits. The SSH host key is still verified, and missing or
+  unsigned baselines are never approvable. The NixOS module can add an SSH
+  account that runs only `approve` (`approvals.ssh`), for automation.
+- Webhook notifications: `WEBHOOK_URL` or `WEBHOOK_URL_FILE` (NixOS:
+  `notifications.webhook.urlFile`) POSTs every event as JSON, with the
+  differing initrd entries and PCRs and the approval id of a refusal, for
+  example to a Home Assistant automation.
+
 - The NixOS module exposes a generation-specific initrd baseline command. Its
   `--prepare-only` and `--check-collected` modes let controllers pull a signed
   baseline and let reboot workflows verify collection before proceeding.

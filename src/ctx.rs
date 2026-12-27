@@ -63,6 +63,11 @@ pub struct Ctx {
     pub state: Option<State>,
     /// How far collecting the PCR baseline of the current boot got.
     pub pcr_collection: PcrCollection,
+    /// Id of the refusal last reported, so a different change is reported
+    /// again while the state stays the same.
+    pub last_refusal: Option<String>,
+    /// The approval the current unlock attempt uses, for its notification.
+    pub used_approval: Option<serde_json::Value>,
     pub passphrase: Option<Zeroizing<String>>,
 }
 
@@ -178,6 +183,8 @@ impl Ctx {
             deadline: Instant::now() + Duration::from_secs(3600),
             state: None,
             pcr_collection: PcrCollection::default(),
+            last_refusal: None,
+            used_approval: None,
             passphrase: None,
         })
     }

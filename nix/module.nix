@@ -39,6 +39,14 @@ let
         ]
       }
     '';
+  approvalSsh = cfg.approvals.ssh;
+  approvalsUsed =
+    approvalSsh.enable || any (instance: instance.approvals.enable) (attrValues cfg.instances);
+  approvalCommand = pkgs.writeShellScript "luks-ssh-unlock-approve" ''
+    export APPROVALS_DIR=${escapeShellArg (toString cfg.approvals.dir)}
+    export APPROVAL_TTL=${toString cfg.approvals.ttl}
+    exec ${package}/bin/luks-ssh-unlock approve-ssh
+  '';
   initrdBaseline = pkgs.writeShellScript "luks-ssh-unlock-initrd-checksum" ''
     set -euo pipefail
     MODE="''${1:-}"
@@ -457,47 +465,78 @@ in
   config = mkIf cfg.enable {
     environment.systemPackages = [ package ] ++ adHocUnlockers;
 
-    users.users = mapAttrs (_: instance: {
-      name = receiverUser instance;
-      isSystemUser = true;
-      group = receiverUser instance;
-      home = "/var/empty";
-      createHome = false;
-      shell = pkgs.bashInteractive;
-      openssh.authorizedKeys.keys = instance.initrdCheck.pushReceiver.authorizedKeys;
-    }) (mapAttrs' (_: instance: nameValuePair (receiverUser instance) instance) receivers);
-    users.groups = mapAttrs' (_: instance: nameValuePair (receiverUser instance) { }) receivers;
+    users.users =
+      optionalAttrs approvalSsh.enable {
+        ${approvalSsh.user} = {
+          isSystemUser = true;
+          group = cfg.approvals.group;
+          home = "/var/empty";
+          createHome = false;
+          shell = pkgs.bashInteractive;
+          openssh.authorizedKeys.keys = approvalSsh.authorizedKeys;
+        };
+      }
+      // mapAttrs (_: instance: {
+        name = receiverUser instance;
+        isSystemUser = true;
+        group = receiverUser instance;
+        home = "/var/empty";
+        createHome = false;
+        shell = pkgs.bashInteractive;
+        openssh.authorizedKeys.keys = instance.initrdCheck.pushReceiver.authorizedKeys;
+      }) (mapAttrs' (_: instance: nameValuePair (receiverUser instance) instance) receivers);
+    users.groups =
+      mapAttrs' (_: instance: nameValuePair (receiverUser instance) { }) receivers
+      // optionalAttrs approvalsUsed { ${cfg.approvals.group} = { }; };
     services = {
-      openssh.enable = mkIf (receivers != { }) (mkDefault true);
-      openssh.extraConfig = concatStringsSep "\n" (
-        mapAttrsToList (name: instance: ''
-          Match User ${receiverUser instance}
-            ForceCommand ${receiverCommand name instance}
+      openssh.enable = mkIf (receivers != { } || approvalSsh.enable) (mkDefault true);
+      openssh.extraConfig =
+        optionalString approvalSsh.enable ''
+          Match User ${approvalSsh.user}
+            ForceCommand ${approvalCommand}
             PAMServiceName luks-ssh-unlock-push
             ${optionalString (
-              instance.initrdCheck.pushReceiver.authorizedKeysFile != null
-            ) "AuthorizedKeysFile ${instance.initrdCheck.pushReceiver.authorizedKeysFile}"}
+              approvalSsh.authorizedKeysFile != null
+            ) "AuthorizedKeysFile ${approvalSsh.authorizedKeysFile}"}
             DisableForwarding yes
             PermitTTY no
             PermitUserRC no
             PasswordAuthentication no
             KbdInteractiveAuthentication no
           Match all
-        '') receivers
-      );
+        ''
+        + concatStringsSep "\n" (
+          mapAttrsToList (name: instance: ''
+            Match User ${receiverUser instance}
+              ForceCommand ${receiverCommand name instance}
+              PAMServiceName luks-ssh-unlock-push
+              ${optionalString (
+                instance.initrdCheck.pushReceiver.authorizedKeysFile != null
+              ) "AuthorizedKeysFile ${instance.initrdCheck.pushReceiver.authorizedKeysFile}"}
+              DisableForwarding yes
+              PermitTTY no
+              PermitUserRC no
+              PasswordAuthentication no
+              KbdInteractiveAuthentication no
+            Match all
+          '') receivers
+        );
     };
     # A checksum-only SSH login needs no logind user session. Avoid creating
     # transient user managers that can race a NixOS switch's user activation.
-    security.pam.services.luks-ssh-unlock-push = mkIf (receivers != { }) {
+    security.pam.services.luks-ssh-unlock-push = mkIf (receivers != { } || approvalSsh.enable) {
       startSession = false;
     };
     # `d` creates the directory and sets its mode, and never touches what is
     # in it: holds placed at run time survive activations and reboots. World
     # readable (the files hold only a reason and a time), writable by root,
     # which is also who the helper runs as.
+    # Approvals: root writes refusals, the approvers' group writes
+    # approvals; set-group-id so every file there belongs to that group.
     systemd.tmpfiles.rules = [
       "d ${toString cfg.holdsDir} 0755 root root - -"
     ]
+    ++ optional approvalsUsed "d ${toString cfg.approvals.dir} 2770 root ${cfg.approvals.group} - -"
     ++ concatLists (
       mapAttrsToList (
         _: instance:
@@ -624,7 +663,15 @@ in
                 TMPDIR=${toString tmpdir}
               ''}
 
+              ${optionalString instance.approvals.enable ''
+                APPROVALS_ENABLE=1
+                APPROVALS_DIR=${toString cfg.approvals.dir}
+                APPROVAL_TTL=${toString cfg.approvals.ttl}
+              ''}
               ${optionalString notifications.enable ''
+                ${optionalString (notifications.webhook.urlFile != null) ''
+                  WEBHOOK_URL_FILE=${toString notifications.webhook.urlFile}
+                ''}
                 ${optionalString notifications.apprise.enable ''
                   ${optionalString (notifications.apprise.url != "") ''
                     APPRISE_URL=${escapeShellArg notifications.apprise.url}
@@ -1119,6 +1166,56 @@ in
         this directory, and the helper writes it for users of its groups.
       '';
     };
+    approvals = {
+      dir = mkOption {
+        type = types.path;
+        default = "/var/lib/luks-ssh-unlock/approvals";
+        description = ''
+          Where refused unlocks wait for an approval and approvals wait to be
+          used (`luks-ssh-unlock approvals`, `luks-ssh-unlock approve TARGET
+          ID`). Runtime state, like {option}`holdsDir`.
+        '';
+      };
+      group = mkOption {
+        type = types.str;
+        default = "luks-ssh-unlock-approve";
+        description = ''
+          Group that may approve refused unlocks: it can read the refusals
+          and write approvals. Created when approvals are enabled; add
+          people to it to let them run `luks-ssh-unlock approve`.
+        '';
+      };
+      ttl = mkOption {
+        type = types.ints.between 60 86400;
+        default = 900;
+        description = ''
+          Seconds a refusal can be approved after it was last seen, and an
+          approval stays usable.
+        '';
+      };
+      ssh = {
+        enable = mkEnableOption ''
+          an SSH account whose only command is `approve TARGET ID [BY]` (and
+          `approvals`), for automation such as a Home Assistant action on a
+          notification. Whoever holds one of its keys can approve every
+          approvable refusal of this controller'';
+        user = mkOption {
+          type = types.str;
+          default = "luks-ssh-unlock-approve";
+          description = "Name of the approvers' SSH account.";
+        };
+        authorizedKeys = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = "Public keys that may approve.";
+        };
+        authorizedKeysFile = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "File with the public keys that may approve, instead of the user's default.";
+        };
+      };
+    };
     tui = {
       extraCommands = mkOption {
         type = types.listOf types.str;
@@ -1480,6 +1577,14 @@ in
               default = null;
               description = "File path to append events to (EVENTS_FILE).";
             };
+            approvals.enable = mkEnableOption ''
+              approving a refused unlock once. When the initrd differs from
+              its baseline or the TPM PCRs differ from theirs, the refusal
+              gets an id; `luks-ssh-unlock approve TARGET ID` (or the
+              approvers' SSH account) lets the next check unlock if it sees
+              exactly the same differences. The SSH host key is always
+              verified; missing or unsigned baselines and failed checks are
+              never approvable'';
             dhcpListener = mkOption {
               type = types.submodule {
                 options = {
@@ -2032,6 +2137,18 @@ in
               type = types.submodule {
                 options = {
                   enable = mkEnableOption "Enable notifications.";
+                  webhook = {
+                    urlFile = mkOption {
+                      type = nullPathOrStr;
+                      default = null;
+                      description = ''
+                        File holding a URL every event is POSTed to as JSON
+                        (WEBHOOK_URL_FILE), such as a Home Assistant webhook.
+                        Refusals carry what differs and the approval id.
+                        Read at each event, so it may be a secret.
+                      '';
+                    };
+                  };
                   apprise = mkOption {
                     type = types.submodule {
                       options = {

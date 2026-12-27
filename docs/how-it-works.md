@@ -25,6 +25,8 @@ next one starts after `SLEEP_INTERVAL`.
    through the same uploaded measurer and compare them with the baseline
    collected from the booted host. A missing baseline or a differing PCR
    refuses the unlock. See [measured boot](#measured-boot-tpm-pcrs).
+   With approvals enabled, a differing initrd or PCR can be
+   [approved](#approving-a-refused-unlock) once.
 6. **Unlock.** Send the passphrase with the configured method.
 
 With `--ipv4` or `--ipv6`, the target is resolved once per check (through the
@@ -145,6 +147,69 @@ came from this machine's TPM rather than its sysfs, so a target whose
 kernel was replaced can still lie about them — the same limitation as the
 file checksum, one layer earlier. A TPM quote, verified against the TPM's
 endorsement key, is the tool that closes that hole.
+
+## Approving a refused unlock
+
+A firmware or dbx update changes PCR 7, and an initrd built elsewhere
+differs from its baseline: both refuse the unlock until someone types the
+passphrase at the console. With `APPROVALS_ENABLE`, an operator can let the
+unlocker go ahead once instead:
+
+1. The refusal gets an id: a hash over the target and what differs (every
+   changed initrd entry, and each differing PCR's expected and actual
+   value). It is written to `APPROVALS_DIR/<target>.pending.json`, logged
+   (with the command to approve it) and sent to the webhook with the
+   details.
+2. `luks-ssh-unlock approvals` lists what is waiting;
+   `luks-ssh-unlock approve TARGET ID [--by NAME]` approves one. It accepts
+   only the id that is pending and not expired.
+3. The unlocker notices the approval within a second, checks again and
+   sends the passphrase only if the checks produce the same id. It removes
+   the approval as it uses it and logs and notifies who approved what.
+
+An approval never covers a missing or unsigned baseline, a check that
+could not run, a hold, or the SSH host key, which is verified as always. A
+different change, even on the same target, needs a new approval.
+
+Approvals are written by root or by members of the approvers' group
+(`approvals.group` in the NixOS module), which can read the refusals and
+write approvals. The module's `approvals.ssh` account runs nothing but
+`approve TARGET ID [BY]` and `approvals`, and answers with one line of JSON,
+for automation such as an action button on a phone notification.
+
+### Webhook
+
+With `WEBHOOK_URL` or `WEBHOOK_URL_FILE`, every notification is also POSTed
+as JSON:
+
+```json
+{
+  "source": "luks-ssh-unlock",
+  "version": 1,
+  "controller": "controller-host",
+  "target": "target",
+  "host": "target.example.com",
+  "event": "warning",
+  "state": "tpm-failed",
+  "message": "Not unlocking target.example.com: ...",
+  "time": "2026-12-27T17:00:00Z",
+  "approve": "approve target 0123456789abcdef",
+  "refusal": {
+    "id": "0123456789abcdef",
+    "reason": "TPM PCRs differ from their baseline: 7",
+    "initrd": null,
+    "tpm": [{ "index": 7, "expected": "...", "actual": "..." }],
+    "since": "...",
+    "expires": "..."
+  }
+}
+```
+
+`refusal` and `approve` are present only on approvable refusals;
+`initrd.entries` lists up to 20 of the changed entries, `initrd.changed`
+counts all of them. An unlock that used an approval has `"state":
+"approved"` and an `approval` object; a successful unlock has
+`"event": "success"`, and the `approval` object too if one was used.
 
 ## What is logged and sent
 

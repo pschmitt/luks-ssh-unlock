@@ -87,8 +87,9 @@ impl Ctx {
     }
 
     /// Log MESSAGE and, outside status probes, send it to every configured
-    /// notification channel.
-    pub fn notify(&self, event: Event, message: &str) {
+    /// notification channel. EXTRA (an object) adds fields for the webhook:
+    /// the state, a refusal that may be approved, an approval that was used.
+    pub fn notify_with(&self, event: Event, message: &str, extra: Option<serde_json::Value>) {
         self.log.log(event.level(), message);
         if self.mode == Mode::Status {
             return;
@@ -136,11 +137,69 @@ impl Ctx {
             }
         }
 
+        if let Some(url) = self.webhook_url() {
+            let mut body = serde_json::json!({
+                "source": "luks-ssh-unlock",
+                "version": 1,
+                "controller": controller_name(),
+                "target": self.s.target_name.as_deref().unwrap_or(&self.s.hostname),
+                "host": self.s.hostname,
+                "event": event.as_str(),
+                "message": message,
+                "time": crate::approval::rfc3339(jiff::Timestamp::now()),
+            });
+            if let Some(serde_json::Value::Object(extra)) = extra
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.extend(extra);
+            }
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .timeout_global(Some(std::time::Duration::from_secs(15)))
+                .user_agent(concat!("luks-ssh-unlock/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .into();
+            // The URL may carry a secret (a Home Assistant webhook id): the
+            // error is reported without it.
+            if let Err(e) = agent.post(&url).send_json(body) {
+                let why = match e {
+                    ureq::Error::StatusCode(code) => format!("HTTP {code}"),
+                    ureq::Error::Timeout(_) => "timed out".into(),
+                    _ => "request failed".into(),
+                };
+                self.log.warn(format!("Webhook notification failed: {why}"));
+            }
+        }
+
         if let Some(recipient) = &n.email_recipient
             && let Err(e) = self.send_mail(recipient, event, message)
         {
             self.log
                 .warn(format!("Mail notification to {recipient} failed: {e}"));
+        }
+    }
+
+    /// The webhook URL: given directly, or read from its file now (so a
+    /// rotated secret is picked up without a restart).
+    fn webhook_url(&self) -> Option<String> {
+        let n = &self.s.notify;
+        if let Some(url) = &n.webhook_url {
+            return Some(url.clone());
+        }
+        let path = n.webhook_url_file.as_ref()?;
+        match fs::read_to_string(path) {
+            Ok(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Ok(_) => {
+                self.log
+                    .warn(format!("Webhook URL file {} is empty", path.display()));
+                None
+            }
+            Err(e) => {
+                self.log.warn(format!(
+                    "Cannot read the webhook URL file {}: {e}",
+                    path.display()
+                ));
+                None
+            }
         }
     }
 
@@ -192,4 +251,11 @@ impl Ctx {
             ))
         }
     }
+}
+
+/// This controller's host name, for the webhook payload.
+fn controller_name() -> String {
+    fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }

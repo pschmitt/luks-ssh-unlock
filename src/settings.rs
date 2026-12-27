@@ -354,6 +354,41 @@ pub struct GlobalOpts {
     )]
     pub email_subject: Option<String>,
 
+    /// POST a JSON event to this URL (e.g. a Home Assistant webhook) [env: WEBHOOK_URL]
+    #[arg(
+        long,
+        global = true,
+        value_name = "URL",
+        help_heading = "Notifications"
+    )]
+    pub webhook_url: Option<String>,
+
+    /// Read the webhook URL from this file, at each event [env: WEBHOOK_URL_FILE]
+    #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        help_heading = "Notifications"
+    )]
+    pub webhook_url_file: Option<String>,
+
+    /// Let an operator approve a refused unlock once (`approve TARGET ID`) [env: APPROVALS_ENABLE]
+    #[arg(long, global = true, help_heading = "Approvals")]
+    pub approvals: bool,
+
+    /// Directory of pending refusals and approvals [env: APPROVALS_DIR, default: /var/lib/luks-ssh-unlock/approvals]
+    #[arg(long, global = true, value_name = "DIR", help_heading = "Approvals")]
+    pub approvals_dir: Option<String>,
+
+    /// Seconds a refusal can be approved after it was last seen, and an approval stays valid [env: APPROVAL_TTL, default: 900]
+    #[arg(
+        long,
+        global = true,
+        value_name = "SECONDS",
+        help_heading = "Approvals"
+    )]
+    pub approval_ttl: Option<String>,
+
     /// Directory of the per-target holds [env: HOLDS_DIR, default: /var/lib/luks-ssh-unlock/holds]
     #[arg(long, global = true, value_name = "DIR", help_heading = "Holds")]
     pub holds_dir: Option<String>,
@@ -464,6 +499,25 @@ pub struct Notifications {
     pub email_from: Option<String>,
     pub email_subject: Option<String>,
     pub msmtp_account: Option<String>,
+    pub webhook_url: Option<String>,
+    pub webhook_url_file: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Approvals {
+    pub enable: bool,
+    pub dir: PathBuf,
+    pub ttl: std::time::Duration,
+}
+
+impl Default for Approvals {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            dir: PathBuf::from(crate::approval::DEFAULT_DIR),
+            ttl: crate::approval::DEFAULT_TTL,
+        }
+    }
 }
 
 /// Fully resolved configuration of one target.
@@ -500,6 +554,7 @@ pub struct Settings {
     /// target by (the host name is always checked too).
     pub holds_dir: PathBuf,
     pub target_name: Option<String>,
+    pub approvals: Approvals,
 }
 
 /// Values that mean "off" for boolean environment variables. The shell
@@ -818,6 +873,28 @@ impl Settings {
                 email_from: val(&opts.email_from, "EMAIL_FROM"),
                 email_subject: val(&opts.email_subject, "EMAIL_SUBJECT"),
                 msmtp_account: val(&opts.msmtp_email_account, "MSMTP_ACCOUNT"),
+                webhook_url: val(&opts.webhook_url, "WEBHOOK_URL"),
+                webhook_url_file: val(&opts.webhook_url_file, "WEBHOOK_URL_FILE")
+                    .map(PathBuf::from),
+            },
+            approvals: Approvals {
+                enable: flag(opts.approvals, "APPROVALS_ENABLE"),
+                dir: val(&opts.approvals_dir, "APPROVALS_DIR").map_or_else(
+                    || PathBuf::from(crate::approval::DEFAULT_DIR),
+                    PathBuf::from,
+                ),
+                ttl: match val(&opts.approval_ttl, "APPROVAL_TTL") {
+                    None => crate::approval::DEFAULT_TTL,
+                    Some(v) => std::time::Duration::from_secs(
+                        v.trim()
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|s| (60..=86_400).contains(s))
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("APPROVAL_TTL must be 60 to 86400 seconds")
+                            })?,
+                    ),
+                },
             },
             holds_dir: PathBuf::from(
                 val(&opts.holds_dir, "HOLDS_DIR").unwrap_or(crate::hold::DEFAULT_DIR.into()),

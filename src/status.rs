@@ -236,6 +236,10 @@ impl Ctx {
                         _ if self.s.initrd.tpm_pcr_file.is_some() => TpmResult::Skipped,
                         _ => TpmResult::NotConfigured,
                     };
+                    let tpm = match tpm {
+                        TpmResult::Differs { reason, .. } => TpmResult::Failed(reason),
+                        t => t,
+                    };
                     if let TpmResult::Failed(reason) = &tpm {
                         note(Severity::Error, reason.clone());
                         report.tpm_failed = true;
@@ -270,7 +274,8 @@ impl Ctx {
                                     .into(),
                                 )
                             }
-                            ChecksumResult::Failed(reason) => {
+                            ChecksumResult::Failed(reason)
+                            | ChecksumResult::Differs { reason, .. } => {
                                 note(Severity::Error, reason.clone());
                                 TargetState::Initrd(format!("refusing to unlock: {reason}"))
                             }

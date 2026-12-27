@@ -1,6 +1,7 @@
 //! luks-ssh-unlock: unlock LUKS-encrypted hosts by feeding their initrd the
 //! passphrase over SSH, after making sure it is the initrd we expect.
 
+mod approval;
 mod checksum;
 mod console;
 mod ctx;
@@ -93,6 +94,28 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Unlock a refused target once anyway: approve the refusal ID that
+    /// `approvals` (or the notification) shows. Only the change that was
+    /// shown is approved; the SSH host key is still verified
+    Approve {
+        /// Target name (the NixOS instance name, or the host name)
+        target: String,
+        /// The refusal id (16 hex digits)
+        id: String,
+        /// Who approves [default: the invoking user]
+        #[arg(long)]
+        by: Option<String>,
+    },
+    /// List the refused unlocks that wait for an approval
+    Approvals {
+        /// Print them as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// The forced command of the approvers' SSH account: runs
+    /// `approve TARGET ID [BY]` or `approvals` from SSH_ORIGINAL_COMMAND
+    #[command(hide = true)]
+    ApproveSsh,
     /// Interactive dashboard of all targets (default without any argument)
     #[command(visible_alias = "ui")]
     Tui {
@@ -213,6 +236,23 @@ fn hold_store(opts: &GlobalOpts) -> hold::HoldStore {
     ))
 }
 
+fn approval_store(opts: &GlobalOpts) -> approval::ApprovalStore {
+    let dir = opts
+        .approvals_dir
+        .clone()
+        .or_else(|| process_env("APPROVALS_DIR"))
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| approval::DEFAULT_DIR.into());
+    let ttl = opts
+        .approval_ttl
+        .clone()
+        .or_else(|| process_env("APPROVAL_TTL"))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| (60..=86_400).contains(s))
+        .map_or(approval::DEFAULT_TTL, std::time::Duration::from_secs);
+    approval::ApprovalStore::new(dir, ttl)
+}
+
 fn context(opts: &GlobalOpts, mode: Mode) -> Result<Ctx> {
     let settings = Settings::resolve(opts, &process_env).map_err(|e| Exit(2, format!("{e:#}")))?;
     let log = Logger::stderr(settings.debug);
@@ -266,6 +306,23 @@ fn real_main() -> Result<bool> {
         Cmd::Holds { json } => {
             elevate::forbid();
             hold::cli::list(&hold_store(&cli.opts), json)
+        }
+        Cmd::Approve { target, id, by } => {
+            elevate::forbid();
+            let by = by.map_or_else(hold::default_author, |b| {
+                hold::display_safe(&b, hold::MAX_BY)
+            });
+            approval::cli::approve(&approval_store(&cli.opts), &target, &id, &by)
+        }
+        Cmd::Approvals { json } => {
+            elevate::forbid();
+            approval::cli::list(&approval_store(&cli.opts), json)
+        }
+        Cmd::ApproveSsh => {
+            elevate::forbid();
+            let line = process_env("SSH_ORIGINAL_COMMAND").unwrap_or_default();
+            let user = process_env("USER").unwrap_or_else(|| "?".into());
+            approval::cli::ssh(&approval_store(&cli.opts), &line, &user)
         }
         Cmd::Status { json } => {
             let mut ctx = context(&cli.opts, Mode::Status)?;

@@ -40,6 +40,12 @@ pub enum TpmResult {
     Skipped,
     Passed,
     Failed(String),
+    /// The PCRs were read and differ from the baseline. Unlike
+    /// [`Self::Failed`], an operator may approve this.
+    Differs {
+        reason: String,
+        pcrs: Vec<crate::approval::PcrDiff>,
+    },
 }
 
 /// Collecting the PCR baseline of the boot the target is in; reset when it
@@ -143,23 +149,25 @@ fn select(
 fn compare(
     expected: &[(u32, String)],
     actual: &[(u32, String)],
-) -> std::result::Result<(), String> {
-    let differs: Vec<String> = expected
+) -> std::result::Result<(), (String, Vec<crate::approval::PcrDiff>)> {
+    let differs: Vec<crate::approval::PcrDiff> = expected
         .iter()
-        .filter(|(index, hex)| {
-            actual
-                .iter()
-                .find(|(i, _)| i == index)
-                .is_none_or(|(_, h)| h != hex)
+        .filter_map(|(index, hex)| {
+            let got = actual.iter().find(|(i, _)| i == index).map(|(_, h)| h);
+            (got != Some(hex)).then(|| crate::approval::PcrDiff {
+                index: *index,
+                expected: Some(hex.clone()),
+                actual: got.cloned(),
+            })
         })
-        .map(|(index, _)| index.to_string())
         .collect();
     if differs.is_empty() {
         Ok(())
     } else {
-        Err(format!(
-            "TPM PCRs differ from their baseline: {}",
-            differs.join(",")
+        let list: Vec<String> = differs.iter().map(|d| d.index.to_string()).collect();
+        Err((
+            format!("TPM PCRs differ from their baseline: {}", list.join(",")),
+            differs,
         ))
     }
 }
@@ -255,8 +263,8 @@ impl Ctx {
             Ok(actual) => actual,
             Err(why) => return Ok(TpmResult::Failed(why)),
         };
-        if let Err(why) = compare(&expected, &actual) {
-            return Ok(TpmResult::Failed(why));
+        if let Err((reason, pcrs)) = compare(&expected, &actual) {
+            return Ok(TpmResult::Differs { reason, pcrs });
         }
         self.log.info(format!(
             "The TPM PCRs of {} match their baseline",
@@ -418,10 +426,14 @@ mod tests {
     fn compares_values() {
         let expected = vec![(2, "aa".to_string()), (7, "bb".to_string())];
         assert!(compare(&expected, &expected.clone()).is_ok());
-        let err = compare(&expected, &[(2, "aa".into()), (7, "cc".into())]).unwrap_err();
+        let (err, diffs) = compare(&expected, &[(2, "aa".into()), (7, "cc".into())]).unwrap_err();
         assert!(err.ends_with(": 7"), "{err}");
-        let err = compare(&expected, &[(7, "bb".into())]).unwrap_err();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].expected.as_deref(), Some("bb"));
+        assert_eq!(diffs[0].actual.as_deref(), Some("cc"));
+        let (err, diffs) = compare(&expected, &[(7, "bb".into())]).unwrap_err();
         assert!(err.ends_with(": 2"), "{err}");
+        assert_eq!(diffs[0].actual, None);
     }
 
     #[test]

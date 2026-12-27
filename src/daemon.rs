@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::Serialize;
 
+use crate::approval::{ApprovalStore, Refusal};
 use crate::checksum::ChecksumResult;
 use crate::ctx::Ctx;
 use crate::log::Level;
@@ -66,9 +67,142 @@ impl Ctx {
         }
         self.state = Some(state);
         match event {
-            Some(event) => self.notify(event, message),
+            Some(event) => {
+                self.notify_with(event, message, Some(serde_json::json!({ "state": state })))
+            }
             None => self.log.log(level, message),
         }
+    }
+
+    /// The name approvals use: the instance name, else the host.
+    fn approval_name(&self) -> String {
+        self.s
+            .target_name
+            .clone()
+            .unwrap_or_else(|| self.s.hostname.clone())
+    }
+
+    fn approvals(&self) -> ApprovalStore {
+        ApprovalStore::new(&self.s.approvals.dir, self.s.approvals.ttl)
+    }
+
+    /// Refuse with STATE. Reported when the state changes, and also when
+    /// the refusal is a different one than last time.
+    fn refuse(&mut self, state: State, message: &str, refusal: Option<&Refusal>) {
+        let id = refusal.map(|r| r.id.clone());
+        let new = self.state != Some(state) || self.last_refusal != id || self.s.once;
+        self.state = Some(state);
+        self.last_refusal = id;
+        if !new {
+            self.log.debug(format!("{message} (unchanged)"));
+            return;
+        }
+        let mut extra = serde_json::json!({ "state": state });
+        if let Some(r) = refusal {
+            extra["refusal"] = serde_json::to_value(r).unwrap_or_default();
+            extra["approve"] = format!("approve {} {}", r.target, r.id).into();
+        }
+        self.notify_with(Event::Warning, message, Some(extra));
+    }
+
+    /// The initrd and TPM checks: `None` to go ahead and unlock, else the
+    /// state the refusal left.
+    fn verify_or_refuse(&mut self, host: &str) -> Result<Option<State>> {
+        let mut reasons: Vec<String> = Vec::new();
+        let mut entries: Option<Vec<String>> = None;
+        let mut pcrs = None;
+        match self.check_initrd_checksum()? {
+            ChecksumResult::Failed(reason) => {
+                let msg = format!("Not unlocking {host}: {reason}.{}", self.retry_hint());
+                self.refuse(State::ChecksumFailed, &msg, None);
+                return Ok(Some(State::ChecksumFailed));
+            }
+            ChecksumResult::Differs { reason, entries: e } => {
+                reasons.push(reason);
+                entries = Some(e);
+            }
+            ChecksumResult::Passed | ChecksumResult::NotConfigured | ChecksumResult::Skipped => {}
+        }
+        match self.check_tpm_pcrs()? {
+            TpmResult::Failed(reason) => {
+                reasons.push(reason);
+                let state = if entries.is_some() {
+                    State::ChecksumFailed
+                } else {
+                    State::TpmFailed
+                };
+                let msg = format!(
+                    "Not unlocking {host}: {}.{}",
+                    reasons.join("; "),
+                    self.retry_hint()
+                );
+                self.refuse(state, &msg, None);
+                return Ok(Some(state));
+            }
+            TpmResult::Differs { reason, pcrs: p } => {
+                reasons.push(reason);
+                pcrs = Some(p);
+            }
+            TpmResult::Passed | TpmResult::NotConfigured | TpmResult::Skipped => {}
+        }
+        if reasons.is_empty() {
+            return Ok(None);
+        }
+        let state = if entries.is_some() {
+            State::ChecksumFailed
+        } else {
+            State::TpmFailed
+        };
+        let reason = reasons.join("; ");
+        if !self.s.approvals.enable {
+            let msg = format!("Not unlocking {host}: {reason}.{}", self.retry_hint());
+            self.refuse(state, &msg, None);
+            return Ok(Some(state));
+        }
+
+        let name = self.approval_name();
+        let now = jiff::Timestamp::now();
+        let refusal = Refusal::new(
+            &name,
+            host,
+            &reason,
+            entries.as_deref(),
+            pcrs,
+            now,
+            self.s.approvals.ttl,
+        );
+        let store = self.approvals();
+        if let Some(approval) = store.take(&name, &refusal.id, now) {
+            self.last_refusal = None;
+            self.used_approval = serde_json::to_value(&approval).ok();
+            let msg = format!(
+                "Unlocking {host} despite: {reason}. Approved by {} at {} (refusal {}); the SSH host key is still verified",
+                approval.by, approval.at, approval.id
+            );
+            self.notify_with(
+                Event::Warning,
+                &msg,
+                Some(serde_json::json!({ "state": "approved", "approval": approval })),
+            );
+            return Ok(None);
+        }
+        let refusal = match store.record(&refusal) {
+            Ok(r) => r,
+            Err(e) => {
+                self.log.warn(format!(
+                    "Cannot record the refusal of {host} for approval in {}: {e}",
+                    store.dir().display()
+                ));
+                refusal
+            }
+        };
+        let msg = format!(
+            "Not unlocking {host}: {reason}. To unlock it once anyway, approve this refusal: `luks-ssh-unlock approve {name} {}`.{}",
+            refusal.id,
+            self.retry_hint()
+        );
+        self.refuse(state, &msg, Some(&refusal));
+        Ok(Some(state))
     }
 
     /// One check of the target, unlocking it if it waits in its initrd. A
@@ -85,6 +219,10 @@ impl Ctx {
             self.pcr_collection = PcrCollection::default();
         }
         if booted? {
+            if self.s.approvals.enable {
+                self.approvals().clear(&self.approval_name());
+            }
+            self.last_refusal = None;
             self.fetch_initrd_checksum()?;
             self.fetch_tpm_pcrs()?;
             self.transition(
@@ -160,19 +298,8 @@ impl Ctx {
             self.log.warn(format!(
                 "Forced unlock: skipping the initrd checksum/signature, TPM PCR and SSH host-key checks for {host} (client-key authentication still applies)"
             ));
-        } else if let ChecksumResult::Failed(reason) = self.check_initrd_checksum()? {
-            let msg = format!("Not unlocking {host}: {reason}.{}", self.retry_hint());
-            self.transition(
-                State::ChecksumFailed,
-                Level::Warning,
-                Some(Event::Warning),
-                &msg,
-            );
-            return Ok(State::ChecksumFailed);
-        } else if let TpmResult::Failed(reason) = self.check_tpm_pcrs()? {
-            let msg = format!("Not unlocking {host}: {reason}.{}", self.retry_hint());
-            self.transition(State::TpmFailed, Level::Warning, Some(Event::Warning), &msg);
-            return Ok(State::TpmFailed);
+        } else if let Some(state) = self.verify_or_refuse(&host)? {
+            return Ok(state);
         }
 
         self.log.info(format!(
@@ -181,12 +308,30 @@ impl Ctx {
         ));
         match self.unlock() {
             Ok(()) => {
+                if self.s.approvals.enable {
+                    self.approvals().clear(&self.approval_name());
+                }
+                self.last_refusal = None;
                 let msg = format!("Unlocked {host}; it should finish booting shortly");
-                self.transition(State::Unlocked, Level::Info, Some(Event::Success), &msg);
+                if let Some(approval) = self.used_approval.take() {
+                    // Always reported: the webhook tells the approver it worked.
+                    self.state = Some(State::Unlocked);
+                    self.notify_with(
+                        Event::Success,
+                        &msg,
+                        Some(serde_json::json!({ "state": State::Unlocked, "approval": approval })),
+                    );
+                } else {
+                    self.transition(State::Unlocked, Level::Info, Some(Event::Success), &msg);
+                }
                 Ok(State::Unlocked)
             }
-            Err(e) if is_timeout(&e) => Err(e),
+            Err(e) if is_timeout(&e) => {
+                self.used_approval = None;
+                Err(e)
+            }
             Err(e) => {
+                self.used_approval = None;
                 let msg = format!(
                     "Failed to unlock {host} (method: {}): {e:#}.{}",
                     self.s.luks_type.as_str(),
@@ -246,7 +391,28 @@ impl Ctx {
         ));
         loop {
             self.tick_logged();
-            std::thread::sleep(Duration::from_secs(self.s.interval));
+            self.sleep_interval();
+        }
+    }
+
+    /// Wait for the next check, or less when an approval arrives: an
+    /// operator who just approved should not wait for the interval.
+    fn sleep_interval(&self) {
+        let until = std::time::Instant::now() + Duration::from_secs(self.s.interval);
+        let watch = self.s.approvals.enable
+            && matches!(self.state, Some(State::ChecksumFailed | State::TpmFailed));
+        let name = self.approval_name();
+        let store = self.approvals();
+        while std::time::Instant::now() < until {
+            if watch && store.has_approval(&name) {
+                self.log
+                    .debug(format!("Approval for {name} arrived; checking now"));
+                return;
+            }
+            std::thread::sleep(
+                Duration::from_secs(1)
+                    .min(until.saturating_duration_since(std::time::Instant::now())),
+            );
         }
     }
 }

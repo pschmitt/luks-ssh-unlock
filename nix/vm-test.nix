@@ -87,7 +87,13 @@ pkgs.testers.runNixOSTest {
       services.luks-ssh-unlock = {
         enable = true;
         inherit package;
+        # The target's push key doubles as an approver key here.
+        approvals.ssh = {
+          enable = true;
+          authorizedKeysFile = "/etc/target-push-key.pub";
+        };
         instances.target = {
+          approvals.enable = true;
           hostname = "target";
           key = "/etc/sshKey";
           passphraseFile = "/etc/luks-test-passphrase";
@@ -157,6 +163,8 @@ pkgs.testers.runNixOSTest {
       image = "${nodes.target.system.build.initialRamdisk}/${nodes.target.system.boot.loader.initrdFile}";
     in
     ''
+      import json
+
       check = "initrd-checksum check --quiet --insecure-ssh -i /etc/sshKey -H target"
       pcrs = "initrd-checksum pcrs --quiet --insecure-ssh -i /etc/sshKey -H target --pcr 0 --pcr 7"
 
@@ -310,6 +318,25 @@ pkgs.testers.runNixOSTest {
           target.succeed("timeout 120 /run/current-system/activate")
           controller.succeed("systemctl stop hold-baseline-lock.service")
           controller.succeed(f"test $(stat -c %i /tmp/private/baselines/target/initrd-checksum/checksum) = {before}")
+
+      with subtest("the approvers' account can only list and approve"):
+          approve_ssh = "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/controller-known-hosts -i /etc/push-key luks-ssh-unlock-approve@controller"
+          controller.succeed("test $(stat -c %a:%G /var/lib/luks-ssh-unlock/approvals) = 2770:luks-ssh-unlock-approve")
+          controller.succeed(
+              "printf '%s' '{\"target\":\"target\",\"host\":\"target\",\"id\":\"0123456789abcdef\",\"reason\":\"test\",\"initrd\":null,\"tpm\":null,\"since\":\"2026-01-01T00:00:00Z\",\"expires\":\"2099-01-01T00:00:00Z\"}'"
+              " > /var/lib/luks-ssh-unlock/approvals/target.pending.json"
+          )
+          listed = json.loads(target.succeed(f"{approve_ssh} approvals"))
+          assert listed["pending"][0]["id"] == "0123456789abcdef", listed
+          wrong = json.loads(target.fail(f"{approve_ssh} approve target fedcba9876543210"))
+          assert not wrong["ok"], wrong
+          target.fail(f"{approve_ssh} id")
+          target.fail(f"{approve_ssh} approve ../etc 0123456789abcdef")
+          ok = json.loads(target.succeed(f"{approve_ssh} approve target 0123456789abcdef vm"))
+          assert ok["approval"]["by"] == "vm (ssh:luks-ssh-unlock-approve)", ok
+          controller.succeed("test -f /var/lib/luks-ssh-unlock/approvals/target.approved.json")
+          controller.succeed("luks-ssh-unlock approvals --json | grep -q 0123456789abcdef")
+          controller.succeed("rm /var/lib/luks-ssh-unlock/approvals/target.*.json")
 
       with subtest("an unreachable controller does not fail activation"):
           controller.succeed("systemctl stop sshd.service")

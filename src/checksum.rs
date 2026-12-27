@@ -20,6 +20,13 @@ pub enum ChecksumResult {
     Skipped,
     Passed,
     Failed(String),
+    /// The initrd differs from its baseline: the changed entries (`+...`,
+    /// `-...` lines of the diff). Unlike [`Self::Failed`], an operator may
+    /// approve this.
+    Differs {
+        reason: String,
+        entries: Vec<String>,
+    },
 }
 
 impl Ctx {
@@ -135,14 +142,16 @@ impl Ctx {
             ));
             return Ok(ChecksumResult::Passed);
         }
-        let changed = text
+        let entries: Vec<String> = text
             .lines()
             .filter(|l| {
                 (l.starts_with('+') && !l.starts_with("+++"))
                     || (l.starts_with('-') && !l.starts_with("---"))
             })
-            .count();
-        let reason = if changed > 0 {
+            .map(str::to_string)
+            .collect();
+        let changed = entries.len();
+        if changed > 0 {
             let mut reason =
                 format!("the initrd differs from its baseline ({changed} changed entries)");
             // initrd-checksum says when the target measured the baseline
@@ -156,15 +165,14 @@ impl Ctx {
                 reason.push_str("; ");
                 reason.push_str(hint.trim());
             }
-            reason
-        } else {
-            let errors: Vec<&str> = text.lines().filter(|l| l.starts_with("ERR")).collect();
-            errors
-                .last()
-                .map(|l| l.to_string())
-                .or_else(|| last_line(&text))
-                .unwrap_or_else(|| format!("initrd-checksum exited with {:?}", out.code))
-        };
+            return Ok(ChecksumResult::Differs { reason, entries });
+        }
+        let errors: Vec<&str> = text.lines().filter(|l| l.starts_with("ERR")).collect();
+        let reason = errors
+            .last()
+            .map(|l| l.to_string())
+            .or_else(|| last_line(&text))
+            .unwrap_or_else(|| format!("initrd-checksum exited with {:?}", out.code));
         Ok(ChecksumResult::Failed(reason))
     }
 
