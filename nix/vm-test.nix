@@ -321,6 +321,9 @@ pkgs.testers.runNixOSTest {
 
       with subtest("the approvers' account can only list and approve"):
           approve_ssh = "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/controller-known-hosts -i /etc/push-key luks-ssh-unlock-approve@controller"
+          # Its parent may be private, as on a controller with receivers.
+          controller.succeed("${pkgs.acl}/bin/setfacl -b /var/lib/luks-ssh-unlock && chmod 700 /var/lib/luks-ssh-unlock")
+          controller.succeed("systemd-tmpfiles --create")
           controller.succeed("test $(stat -c %a:%G /var/lib/luks-ssh-unlock/approvals) = 2770:luks-ssh-unlock-approve")
           controller.succeed(
               "printf '%s' '{\"target\":\"target\",\"host\":\"target\",\"id\":\"0123456789abcdef\",\"reason\":\"test\",\"initrd\":null,\"tpm\":null,\"since\":\"2026-01-01T00:00:00Z\",\"expires\":\"2099-01-01T00:00:00Z\"}'"

@@ -536,7 +536,14 @@ in
     systemd.tmpfiles.rules = [
       "d ${toString cfg.holdsDir} 0755 root root - -"
     ]
-    ++ optional approvalsUsed "d ${toString cfg.approvals.dir} 2770 root ${cfg.approvals.group} - -"
+    ++ optionals approvalsUsed (
+      [ "d ${toString cfg.approvals.dir} 2770 root ${cfg.approvals.group} - -" ]
+      # The parent may be private (the push receivers' baselines live
+      # there too): let the approvers pass through it, like the receivers.
+      ++ optional (
+        dirOf (toString cfg.approvals.dir) != "/"
+      ) "a+ ${dirOf (toString cfg.approvals.dir)} - - - - g:${cfg.approvals.group}:--x"
+    )
     ++ concatLists (
       mapAttrsToList (
         _: instance:
