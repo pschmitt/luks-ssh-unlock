@@ -181,12 +181,16 @@ let
     fi
     DATE_STR=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
     CHECKSUM=$(sha256sum "''${TMP_DIR}/checksum" | cut -d' ' -f1)
+    # Which measurer (and which rules for what it leaves out) wrote the
+    # baseline, so a controller can tell a version skew from a real change.
+    MEASURER=$(${package}/bin/initrd-checksum version 2>/dev/null || true)
 
     jq -n \
       --argjson generation "$GENERATION" \
       --arg date "$DATE_STR" \
       --arg checksum "$CHECKSUM" \
-      '{generation: $generation, date: $date, checksum: $checksum}' \
+      --arg measurer "$MEASURER" \
+      '{generation: $generation, date: $date, checksum: $checksum, measurer: $measurer}' \
       > "''${TMP_DIR}/meta.json"
 
     # Swap the files in. The old signature goes first, so no reader ever

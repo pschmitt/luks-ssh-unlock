@@ -89,6 +89,63 @@ pub fn ignored(rel: &[u8], format: Format) -> bool {
         || rel.windows(IGNORED_INFIX.len()).any(|w| w == IGNORED_INFIX)
 }
 
+/// Whether a measurement leaves `rel` out: an ignored path, or anything
+/// under a pruned top-level directory.
+fn excluded(rel: &[u8], format: Format) -> bool {
+    let pruned = PRUNED.iter().any(|p| {
+        rel.strip_prefix(*p)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+    });
+    pruned || ignored(rel, format)
+}
+
+/// A short fingerprint of what this measurer leaves out. Two measurers with
+/// the same fingerprint produce the same list from the same initrd.
+pub fn rules_fingerprint() -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in PRUNED.iter().chain(IGNORED) {
+        h.update(part);
+        h.update([0]);
+    }
+    h.update(b"prefix\0");
+    h.update(IGNORED_PREFIX);
+    h.update(b"\0infix\0");
+    h.update(IGNORED_INFIX);
+    let digest: [u8; 32] = h.finalize().into();
+    hex(&digest)[..12].to_string()
+}
+
+/// Drop the entries this measurer leaves out from an existing measurement
+/// (a baseline that an older or newer measurer wrote), keeping its format.
+///
+/// Format 2 paths are escaped, and the rules are matched against the escaped
+/// path. That is the same as matching the raw path because no rule contains
+/// a byte that escaping changes (`\`, control bytes), nor `x` or a hex digit
+/// next to one that could pair with an escape (see `rules_survive_escaping`).
+pub fn filter(input: &[u8]) -> Vec<u8> {
+    let (format, body) = match input.strip_prefix(V2_HEADER) {
+        Some(rest) => (Format::V2, rest),
+        None => (Format::V1, input),
+    };
+    let mut out = Vec::with_capacity(input.len());
+    if format == Format::V2 {
+        out.extend_from_slice(V2_HEADER);
+    }
+    for line in body.split_inclusive(|&b| b == b'\n') {
+        let text = line.strip_suffix(b"\n").unwrap_or(line);
+        let rel = text
+            .windows(3)
+            .position(|w| w == b"  /")
+            .map(|i| &text[i + 3..]);
+        if rel.is_some_and(|rel| excluded(rel, format)) {
+            continue;
+        }
+        out.extend_from_slice(line);
+    }
+    out
+}
+
 pub fn hex(digest: &[u8; 32]) -> String {
     use std::fmt::Write as _;
     digest.iter().fold(String::with_capacity(64), |mut s, b| {
@@ -198,6 +255,58 @@ mod tests {
                 "# initrd-measure format 2\n{ab}  /a\\x0ab\n{ab}  /etc/machine-id.old\nsymlink:/nix/store/x\\x20y  /init\nmount  /mnt\n"
             )
         );
+    }
+
+    #[test]
+    fn filter_drops_what_this_measurer_ignores() {
+        let baseline = b"# initrd-measure format 2\n\
+            aa  /etc/os-release\n\
+            bb  /var/cache/fontconfig/CACHEDIR.TAG\n\
+            cc  /etc/resolv.conf\n\
+            dd  /etc/resolv.conf.d\n\
+            ee  /a\\x0ab\n\
+            ff  /dev/null\n\
+            symlink:/x  /bin\n";
+        assert_eq!(
+            filter(baseline),
+            b"# initrd-measure format 2\n\
+              aa  /etc/os-release\n\
+              dd  /etc/resolv.conf.d\n\
+              ee  /a\\x0ab\n\
+              symlink:/x  /bin\n"
+                .to_vec()
+        );
+
+        // Format 1 has no header and matches prefixes.
+        let v1 = b"aa  /etc/os-release\nbb  /etc/resolv.conf.d\n";
+        assert_eq!(filter(v1), b"aa  /etc/os-release\n".to_vec());
+
+        // A measurement this measurer wrote is left as it is.
+        let fresh = render(vec![file("etc/os-release"), file("bin/sh")], Format::V2);
+        assert_eq!(filter(&fresh), fresh);
+    }
+
+    #[test]
+    fn rules_survive_escaping() {
+        let rules = PRUNED
+            .iter()
+            .chain(IGNORED)
+            .chain([&IGNORED_PREFIX, &IGNORED_INFIX]);
+        for rule in rules {
+            let mut escaped = Vec::new();
+            escape(&mut escaped, rule, false);
+            assert_eq!(&escaped, rule, "{:?}", String::from_utf8_lossy(rule));
+        }
+        // The infix could otherwise straddle an escape like `\x0a`.
+        assert!(!IGNORED_INFIX
+            .iter()
+            .any(|b| *b == b'x' || *b == b'\\' || b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_short() {
+        assert_eq!(rules_fingerprint(), rules_fingerprint());
+        assert_eq!(rules_fingerprint().len(), 12);
     }
 
     #[test]

@@ -121,6 +121,12 @@ impl Ctx {
         let text = out.combined();
         for line in text.lines() {
             self.log.debug(format!("initrd-checksum: {line}"));
+            // Warnings (a measurer version skew among them) are shown
+            // whether the check passes or not.
+            if let Some(warning) = line.strip_prefix("WRN ") {
+                self.log
+                    .warn(format!("{}: {}", self.s.hostname, warning.trim()));
+            }
         }
         if out.success() {
             self.log.info(format!(
@@ -137,7 +143,20 @@ impl Ctx {
             })
             .count();
         let reason = if changed > 0 {
-            format!("the initrd differs from its baseline ({changed} changed entries)")
+            let mut reason =
+                format!("the initrd differs from its baseline ({changed} changed entries)");
+            // initrd-checksum says when the target measured the baseline
+            // with other rules than ours: a version skew, not a tampered
+            // initrd, is then a likely cause.
+            if let Some(hint) = text
+                .lines()
+                .filter_map(|l| l.strip_prefix("WRN "))
+                .find(|l| l.contains("measure"))
+            {
+                reason.push_str("; ");
+                reason.push_str(hint.trim());
+            }
+            reason
         } else {
             let errors: Vec<&str> = text.lines().filter(|l| l.starts_with("ERR")).collect();
             errors

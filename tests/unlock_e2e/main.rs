@@ -409,6 +409,7 @@ if [ "$(cat "$base")" = "$(cat '{d}/current-initrd')" ]; then
 fi
 echo "-baseline-entry"
 echo "+current-entry"
+echo "WRN the baseline was measured by initrd-measure 0.2.0 rules=aaa; this controller runs initrd-measure 0.2.0 rules=bbb" >&2
 exit 1
 "#
         ),
@@ -465,6 +466,14 @@ fn changed_initrd_is_not_unlocked() {
     assert!(
         run.stderr
             .contains("differs from its baseline (2 changed entries)"),
+        "{}",
+        why(&run, &fx)
+    );
+    // The helper's hint about a measurer version skew reaches the log.
+    assert!(
+        run.stderr.contains(
+            "2 changed entries); the baseline was measured by initrd-measure 0.2.0 rules=aaa"
+        ),
         "{}",
         why(&run, &fx)
     );

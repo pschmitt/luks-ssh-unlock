@@ -27,6 +27,7 @@ Usage: initrd-measure [--format 1|2] live-root [--root DIR]
        initrd-measure [--format 1|2] image [PATH]
        initrd-measure [--format 1|2] auto [PATH]
        initrd-measure pcrs [--dir DIR] [--bank BANK] INDEX...
+       initrd-measure filter [FILE]
        initrd-measure --version
 
   live-root  Hash the running system's / (needs root), or DIR.
@@ -38,6 +39,11 @@ Usage: initrd-measure [--format 1|2] live-root [--root DIR]
              /sys/class/tpm/tpm0), one `PCR <index> <bank> <hex>`
              line each. BANK is sha1, sha256, sha384 or sha512
              (default: sha256).
+  filter     Print the measurement in FILE (default: stdin) without the
+             entries this measurer leaves out, in the same format. The
+             checker filters a baseline that another version wrote.
+  --version  Print the version and a fingerprint of the rules that
+             decide what is left out.
 
   --format 1 Regular files only, paths verbatim (the original format).
   --format 2 Also symlinks and mount points, with escaped paths (default).
@@ -87,6 +93,7 @@ enum Mode {
         bank: String,
         indices: Vec<u32>,
     },
+    Filter(Option<PathBuf>),
     Version,
 }
 
@@ -130,7 +137,7 @@ fn parse(args: Vec<OsString>) -> Result<(Format, Mode)> {
             }
             Some("--version" | "-V") => return Ok((format, Mode::Version)),
             Some("--help" | "-h") => return Err(usage("")),
-            Some(m @ ("live-root" | "image" | "auto" | "pcrs")) if mode.is_none() => {
+            Some(m @ ("live-root" | "image" | "auto" | "pcrs" | "filter")) if mode.is_none() => {
                 mode = Some(m.to_string());
             }
             Some(s) if s.starts_with('-') => return Err(usage(&format!("unknown option {s}"))),
@@ -159,6 +166,7 @@ fn parse(args: Vec<OsString>) -> Result<(Format, Mode)> {
         Some("live-root") if path.is_none() => Mode::LiveRoot(root),
         Some("image") if root.is_none() => Mode::Image(path),
         Some("auto") if root.is_none() => Mode::Auto(path),
+        Some("filter") if root.is_none() => Mode::Filter(path),
         Some("pcrs") if root.is_none() && path.is_none() && !indices.is_empty() => Mode::Pcrs {
             dir: dir.unwrap_or_else(|| PathBuf::from(pcrs::DEFAULT_DIR)),
             bank: bank.unwrap_or_else(|| "sha256".into()),
@@ -166,7 +174,7 @@ fn parse(args: Vec<OsString>) -> Result<(Format, Mode)> {
         },
         Some(_) => {
             return Err(usage(
-                "--root goes with live-root, a PATH with image or auto, PCR indices with pcrs",
+                "--root goes with live-root, a PATH with image, auto or filter, PCR indices with pcrs",
             ));
         }
         None => return Err(usage("missing mode")),
@@ -224,7 +232,11 @@ fn run(args: Vec<OsString>) -> Result<()> {
     let (format, mode) = parse(args)?;
     let entries = match mode {
         Mode::Version => {
-            println!("initrd-measure {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "initrd-measure {} rules={}",
+                env!("CARGO_PKG_VERSION"),
+                report::rules_fingerprint()
+            );
             return Ok(());
         }
         Mode::LiveRoot(root) => measure_live(root)?,
@@ -235,6 +247,23 @@ fn run(args: Vec<OsString>) -> Result<()> {
             } else {
                 measure_image(&image_path(path))?
             }
+        }
+        Mode::Filter(path) => {
+            let input = match &path {
+                Some(path) => std::fs::read(path)
+                    .map_err(|e| Error::io(&format!("cannot read {}", path.display()), e))?,
+                None => {
+                    let mut buf = Vec::new();
+                    io::Read::read_to_end(&mut io::stdin().lock(), &mut buf)
+                        .map_err(|e| Error::io("cannot read stdin", e))?;
+                    buf
+                }
+            };
+            let mut out = io::stdout().lock();
+            out.write_all(&report::filter(&input))
+                .and_then(|()| out.flush())
+                .map_err(|e| Error::io("cannot write the measurement", e))?;
+            return Ok(());
         }
         Mode::Pcrs { dir, bank, indices } => {
             let values = pcrs::read(&dir, &indices, &bank)?;
@@ -290,6 +319,14 @@ mod tests {
         assert_eq!(
             parse(args(&["live-root", "--root", "/r"])).unwrap(),
             (Format::V2, Mode::LiveRoot(Some("/r".into())))
+        );
+        assert_eq!(
+            parse(args(&["filter", "/b"])).unwrap(),
+            (Format::V2, Mode::Filter(Some("/b".into())))
+        );
+        assert_eq!(
+            parse(args(&["filter"])).unwrap(),
+            (Format::V2, Mode::Filter(None))
         );
         for bad in [
             &["--format", "3", "auto"][..],

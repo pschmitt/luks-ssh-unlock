@@ -66,8 +66,22 @@ the binary in place.
   image's measurement is what the initrd that boots from it shows.
 - A short ignore list leaves out what differs at every boot: the machine ID,
   the initrd SSH host keys, initrd secrets, the early microcode,
-  `/etc/resolv.conf`, and what the systemd initrd adds once the root file
-  system is mounted (`/sysroot`, `/nixos-closure`, `/etc/switch-root.conf`).
+  `/etc/resolv.conf`, fontconfig's cache (`/var/cache/fontconfig`, written
+  when Plymouth draws the passphrase prompt), and what the systemd initrd
+  adds once the root file system is mounted (`/sysroot`, `/nixos-closure`,
+  `/etc/switch-root.conf`).
+
+The target measures its own baseline at activation, with its own version of
+the measurer, and signs it; the controller only collects it. The controller
+measures the running initrd with its own version. So that the two versions'
+ignore lists cannot disagree, the controller first removes from the baseline
+what its own measurer leaves out, then compares. The signature is checked on
+the baseline as collected. A newer controller therefore never refuses a
+baseline because an older target listed a path it now ignores. The reverse
+can still fail: a newer target that ignores a path an older controller still
+lists. `meta.json` records the target's measurer (`initrd-measure VERSION
+rules=FINGERPRINT`, also printed by `initrd-checksum version`), and a refusal
+says so when the fingerprints differ.
 
 A baseline in format 2 starts with `# initrd-measure format 2`; the checker
 measures in the format of the baseline it compares against. Format 1 lists

@@ -34,6 +34,12 @@ options and the container interface are compatible.
 - The dashboard opens a target's console or desktop only when asked (`o`, or
   Enter in its pane), no longer as soon as the target is selected.
   `--auto-open-consoles` or `tui.autoOpenConsoles` brings that back.
+- The controller removes the paths its own measurer ignores from a collected
+  baseline before comparing, so a target that measured its baseline with an
+  older measurer is no longer refused for paths the newer one leaves out.
+  `meta.json` records the measurer that wrote the baseline (with a
+  fingerprint of its ignore rules, from the new `initrd-checksum version`),
+  and a refusal names both measurers when they differ.
 - The initrd check ignores fontconfig's cache (`var/cache/fontconfig/`),
   which Plymouth writes in the running initrd, so a host that shows a
   graphical passphrase prompt is no longer refused with a few changed

@@ -21,6 +21,7 @@ Actions:
   checksum                Detect and hash initrd or live root (default action).
   pcrs                    Print TPM PCR values (needs --pcr, repeatable).
   diff FILE1 FILE2        Unified diff of two existing checksum files (sorted).
+  version                 Print the local measurer's version and rules fingerprint.
 
 Mandatory arguments to long options are mandatory for short options too.
 
@@ -29,7 +30,9 @@ Options (checksum):
   -l, --ssh-user USER     SSH user (default: root).
   -i, --identity FILE     SSH identity file to use.
       --initrd[=PATH]     Force hashing of an initrd image (default: /run/current-system/initrd).
-      --diff FILE         After hashing, show diff vs FILE (sorted).
+      --diff FILE         After hashing, show diff vs FILE (sorted). FILE is first
+                          stripped of the paths this measurer leaves out, so a
+                          baseline from another version compares fairly.
       --format 1|2        Output format (default: that of the --diff FILE, else 2).
                           1 lists regular files only; 2 adds symlinks and mount points.
   -q, --quiet             Suppress checksum stdout and routine info logs; warnings/errors remain.
@@ -363,10 +366,74 @@ diff_hashes() {
   return 1
 }
 
+# The local measurer's version line, with the fingerprint of the rules that
+# decide which paths it leaves out.
+measurer_version() {
+  local bin=""
+
+  bin=$(measure_bin "$(uname -m)") || return 1
+  "$bin" --version
+}
+
+# FILE without the entries the local measurer leaves out: the target that
+# wrote a baseline may have run another version with other rules. Warns about
+# every entry it drops, since the check then covers less than the baseline
+# did. Falls back to FILE as it is (a stricter comparison) if it cannot be
+# filtered.
+filter_baseline() {
+  local file=$1 bin="" filtered="" dropped="" count=0 ours="" theirs=""
+
+  if ! bin=$(measure_bin "$(uname -m)") || ! filtered=$("$bin" filter "$file")
+  then
+    log_warn "cannot filter $file with the local measurer; comparing it as it is"
+    cat "$file"
+    return 0
+  fi
+  printf '%s\n' "$filtered"
+
+  dropped=$(diff <(sort "$file") <(printf '%s\n' "$filtered" | sort) | sed -n 's/^< .*  \(\/.*\)$/\1/p')
+  if [[ -z "$dropped" ]]
+  then
+    return 0
+  fi
+  count=$(printf '%s\n' "$dropped" | wc -l)
+  ours=$("$bin" --version 2>/dev/null)
+  theirs=$(baseline_measurer "$file")
+  log_warn "measurer version skew: the baseline lists ${count} path(s) that this controller's measurer ignores, so they are NOT checked: $(printf '%s\n' "$dropped" | head -n 5 | paste -sd ' ')$( [[ "$count" -gt 5 ]] && printf ' ...'); baseline measured by ${theirs:-an unrecorded measurer}, controller runs ${ours}. Harmless if the controller's luks-ssh-unlock is newer; update the target so its next baseline agrees."
+}
+
+# The measurer recorded in meta.json next to the baseline, if any.
+baseline_measurer() {
+  local meta
+
+  meta="$(dirname "$1")/meta.json"
+  if [[ -r "$meta" ]]
+  then
+    sed -n 's/.*"measurer": *"\([^"]*\)".*/\1/p' "$meta" | head -n 1
+  fi
+}
+
+# After a mismatch: say so when the baseline was measured with other rules
+# than ours. The target records its measurer in meta.json next to the
+# baseline; baselines from before that record nothing.
+measurer_hint() {
+  local theirs="" ours=""
+
+  ours=$(measurer_version 2>/dev/null) || return 0
+  theirs=$(baseline_measurer "$1")
+  if [[ -z "$theirs" ]]
+  then
+    log_warn "the baseline does not record its measurer; this controller runs $ours"
+  elif [[ "$theirs" != "$ours" ]]
+  then
+    log_warn "the baseline was measured by $theirs; this controller runs $ours"
+  fi
+}
+
 run_checksum() {
   local host=$1 initrd_path=$2 initrd_mode=$3 ssh_user=$4
   local diff_target=$5 quiet=$6 format=$7
-  local tmpfile=""
+  local tmpfile="" baseline=""
 
   if [[ -z "$format" ]]
   then
@@ -396,8 +463,20 @@ run_checksum() {
 
   if [[ -n "$diff_target" ]]
   then
-    log_info "diffing checksum output against $diff_target"
-    diff_hashes "$diff_target" "$tmpfile"
+    if [[ ! -f "$diff_target" ]]
+    then
+      log_err "file not found: $diff_target"
+      return 1
+    fi
+    baseline=$(mktemp)
+    add_exit_trap "rm -f '$baseline'"
+    filter_baseline "$diff_target" > "$baseline"
+    log_info "diffing checksum output against $diff_target (without the paths this measurer leaves out)"
+    if ! diff_hashes "$baseline" "$tmpfile"
+    then
+      measurer_hint "$diff_target"
+      return 1
+    fi
   fi
 }
 
@@ -688,6 +767,9 @@ main() {
       fi
 
       run_pcrs "$host" "$ssh_user" "$pcr_bank" "$pcr_dir" "${pcrs[@]}"
+    ;;
+    version)
+      measurer_version
     ;;
     diff)
       if [[ -z "$diff_file1" || -z "$diff_file2" ]]
