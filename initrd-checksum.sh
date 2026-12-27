@@ -381,7 +381,8 @@ measurer_version() {
 # did. Falls back to FILE as it is (a stricter comparison) if it cannot be
 # filtered.
 filter_baseline() {
-  local file=$1 bin="" filtered="" dropped="" count=0 ours="" theirs=""
+  local file=$1 bin="" filtered="" line="" ours="" theirs="" shown=""
+  local dropped=()
 
   if ! bin=$(measure_bin "$(uname -m)") || ! filtered=$("$bin" filter "$file")
   then
@@ -391,26 +392,46 @@ filter_baseline() {
   fi
   printf '%s\n' "$filtered"
 
-  dropped=$(diff <(sort "$file") <(printf '%s\n' "$filtered" | sort) | sed -n 's/^< .*  \(\/.*\)$/\1/p')
-  if [[ -z "$dropped" ]]
+  # Only bash, coreutils and diffutils here: the DHCP fast path runs this
+  # with nothing else on PATH.
+  while IFS= read -r line
+  do
+    if [[ "$line" == "< "*"  /"* ]]
+    then
+      dropped+=("/${line#*  /}")
+    fi
+  done < <(diff <(sort "$file") <(printf '%s\n' "$filtered" | sort))
+  if [[ ${#dropped[@]} -eq 0 ]]
   then
     return 0
   fi
-  count=$(printf '%s\n' "$dropped" | wc -l)
+  shown="${dropped[*]:0:5}"
+  if [[ ${#dropped[@]} -gt 5 ]]
+  then
+    shown+=" ..."
+  fi
   ours=$("$bin" --version 2>/dev/null)
   theirs=$(baseline_measurer "$file")
-  log_warn "measurer version skew: the baseline lists ${count} path(s) that this controller's measurer ignores, so they are NOT checked: $(printf '%s\n' "$dropped" | head -n 5 | paste -sd ' ')$( [[ "$count" -gt 5 ]] && printf ' ...'); baseline measured by ${theirs:-an unrecorded measurer}, controller runs ${ours}. Harmless if the controller's luks-ssh-unlock is newer; update the target so its next baseline agrees."
+  log_warn "measurer version skew: the baseline lists ${#dropped[@]} path(s) that this controller's measurer ignores, so they are NOT checked: ${shown}; baseline measured by ${theirs:-an unrecorded measurer}, controller runs ${ours}. Harmless if the controller's luks-ssh-unlock is newer; update the target so its next baseline agrees."
 }
 
 # The measurer recorded in meta.json next to the baseline, if any.
 baseline_measurer() {
-  local meta
+  local meta line="" re='"measurer": *"([^"]*)"'
 
   meta="$(dirname "$1")/meta.json"
-  if [[ -r "$meta" ]]
+  if [[ ! -r "$meta" ]]
   then
-    sed -n 's/.*"measurer": *"\([^"]*\)".*/\1/p' "$meta" | head -n 1
+    return 0
   fi
+  while IFS= read -r line
+  do
+    if [[ "$line" =~ $re ]]
+    then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  done < "$meta"
 }
 
 # After a mismatch: say so when the baseline was measured with other rules
