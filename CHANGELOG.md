@@ -34,6 +34,11 @@ options and the container interface are compatible.
 - The dashboard opens a target's console or desktop only when asked (`o`, or
   Enter in its pane), no longer as soon as the target is selected.
   `--auto-open-consoles` or `tui.autoOpenConsoles` brings that back.
+- Activation keeps the signed initrd baseline when the initrd is unchanged
+  (same store path, measurer and format, and its signature still verifies
+  with the host key) instead of measuring it again, which saved over a
+  second on every boot. `meta.json` also records the initrd and the format.
+  Its `generation` and `date` then name the activation that measured it.
 - The controller removes the paths its own measurer ignores from a collected
   baseline before comparing, so a target that measured its baseline with an
   older measurer is no longer refused for paths the newer one leaves out.

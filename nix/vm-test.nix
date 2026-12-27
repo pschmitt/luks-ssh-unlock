@@ -241,6 +241,21 @@ pkgs.testers.runNixOSTest {
           controller.succeed("test -s /tmp/private/baselines/target/initrd-checksum/checksum.sig")
           controller.succeed("journalctl --no-pager _SYSTEMD_UNIT=luks-ssh-unlock-target.service + SYSLOG_IDENTIFIER=luks-ssh-unlock-push-target | grep 'Received signed initrd baseline'")
 
+      with subtest("an unchanged initrd keeps its signed baseline"):
+          baseline = "/run/current-system/luks-ssh-unlock-initrd-baseline"
+          files = "/etc/initrd-checksum/checksum /etc/initrd-checksum/checksum.sig /etc/initrd-checksum/meta.json"
+          before = target.succeed(f"stat -c '%n %Y %s' {files}")
+          output = target.succeed(f"{baseline} 2>&1")
+          assert "unchanged" in output, output
+          after = target.succeed(f"stat -c '%n %Y %s' {files}")
+          assert before == after, f"{before}\n{after}"
+          target.succeed("${pkgs.jq}/bin/jq -e '.initrd != null and .format == 2 and (.measurer | startswith(\"initrd-measure \"))' /etc/initrd-checksum/meta.json")
+          # Another measurer (or a different initrd) measures again.
+          target.succeed("${pkgs.jq}/bin/jq '.measurer = \"initrd-measure 0.0.0 rules=000000000000\"' /etc/initrd-checksum/meta.json > /tmp/meta && mv /tmp/meta /etc/initrd-checksum/meta.json")
+          output = target.succeed(f"{baseline} 2>&1")
+          assert "unchanged" not in output, output
+          target.succeed("${pkgs.jq}/bin/jq -e '.measurer != \"initrd-measure 0.0.0 rules=000000000000\"' /etc/initrd-checksum/meta.json")
+
       with subtest("the controller pulls the pending signed baseline"):
           controller.succeed("rm /tmp/private/baselines/target/initrd-checksum/checksum /tmp/private/baselines/target/initrd-checksum/checksum.sig")
           target.succeed("/run/current-system/luks-ssh-unlock-initrd-baseline --prepare-only")

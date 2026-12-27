@@ -135,6 +135,36 @@ let
       exit 0
     fi
 
+    INITRD_PATH="${config.system.build.initialRamdisk}/${config.system.boot.loader.initrdFile}"
+    # Which measurer (and which rules for what it leaves out) wrote the
+    # baseline, so a controller can tell a version skew from a real change.
+    MEASURER=$(${package}/bin/initrd-checksum version 2>/dev/null || true)
+
+    # Every boot activates the system again. Measuring an unchanged initrd
+    # costs over a second, so reuse the baseline when it was measured from
+    # this very initrd (same store path), by the same measurer, in the same
+    # format, and its signature still verifies with this host's key.
+    REUSE=0
+    SIGNED=0
+    if [[ -n "$MEASURER" && -s "$CHECKSUM_FILE" && -s "$SIG_FILE" && -s "$META_FILE" && -r "$SSH_HOST_KEY.pub" ]] \
+      && jq -e \
+        --arg initrd "$INITRD_PATH" \
+        --arg measurer "$MEASURER" \
+        --argjson format ${toString cfg.activationScript.format} \
+        '.initrd == $initrd and .measurer == $measurer and .format == $format' \
+        "$META_FILE" >/dev/null 2>&1 \
+      && ssh-keygen -Y verify \
+        -f <(printf 'host %s\n' "$(cut -d' ' -f1,2 "$SSH_HOST_KEY.pub")") \
+        -I host -n initrd-checksum -s "$SIG_FILE" \
+        < "$CHECKSUM_FILE" >/dev/null 2>&1
+    then
+      REUSE=1
+      SIGNED=1
+      echo "luks-ssh-unlock: the initrd is unchanged; keeping its signed baseline"
+    fi
+
+    if [[ "$REUSE" != 1 ]]
+    then
     # Build the new baseline next to the old one (same file system, so
     # mv is an atomic rename) and keep the old one intact until the new
     # one is complete: a failure leaves the previous baseline as it was.
@@ -143,7 +173,7 @@ let
 
     ${package}/bin/initrd-checksum check \
       --format ${toString cfg.activationScript.format} \
-      --initrd="${config.system.build.initialRamdisk}/${config.system.boot.loader.initrdFile}" \
+      --initrd="$INITRD_PATH" \
       > "''${TMP_DIR}/checksum"
     if [ ! -s "''${TMP_DIR}/checksum" ]
     then
@@ -154,7 +184,6 @@ let
     # Sign the checksum baseline with this host's regular SSH host key, so
     # the operator (whose known_hosts already pins that key) can detect a
     # baseline that was tampered with after being fetched off-host.
-    SIGNED=0
     if [ -r "$SSH_HOST_KEY" ]
     then
       ssh-keygen -q -Y sign \
@@ -181,16 +210,15 @@ let
     fi
     DATE_STR=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
     CHECKSUM=$(sha256sum "''${TMP_DIR}/checksum" | cut -d' ' -f1)
-    # Which measurer (and which rules for what it leaves out) wrote the
-    # baseline, so a controller can tell a version skew from a real change.
-    MEASURER=$(${package}/bin/initrd-checksum version 2>/dev/null || true)
 
     jq -n \
       --argjson generation "$GENERATION" \
       --arg date "$DATE_STR" \
       --arg checksum "$CHECKSUM" \
       --arg measurer "$MEASURER" \
-      '{generation: $generation, date: $date, checksum: $checksum, measurer: $measurer}' \
+      --arg initrd "$INITRD_PATH" \
+      --argjson format ${toString cfg.activationScript.format} \
+      '{generation: $generation, date: $date, checksum: $checksum, measurer: $measurer, initrd: $initrd, format: $format}' \
       > "''${TMP_DIR}/meta.json"
 
     # Swap the files in. The old signature goes first, so no reader ever
@@ -203,6 +231,7 @@ let
       mv -f "''${TMP_DIR}/checksum.sig" "$SIG_FILE"
     fi
     mv -f "''${TMP_DIR}/meta.json" "$META_FILE"
+    fi
     ${optionalString cfg.activationScript.push.enable ''
       # Never publish an unsigned baseline or hold up activation when
       # the controller is unreachable. The controller stages the files
