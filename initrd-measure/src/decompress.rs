@@ -1,8 +1,6 @@
 //! Compressed segments of an initrd image.
 
-use std::cell::Cell;
-use std::io::{self, BufRead, BufReader, Read};
-use std::rc::Rc;
+use std::io::{BufRead, BufReader};
 
 use crate::{Error, Result};
 
@@ -36,18 +34,16 @@ where
         return Ok(data.len() - src.len());
     }
     if data.starts_with(ZSTD) {
-        let pos = Rc::new(Cell::new(0));
-        let mut reader = BufReader::with_capacity(
-            1 << 16,
-            Frames {
-                data,
-                pos: pos.clone(),
-                frame: None,
-            },
-        );
+        // One frame, for the same reason: the kernel's unzstd stops at its
+        // end. Reading on would measure files the kernel never unpacks.
+        let mut src = data;
+        let decoder = ruzstd::decoding::StreamingDecoder::new(&mut src).map_err(|e| {
+            Error::Failed(format!("cannot read the initrd: {e}")).context("in zstd segment")
+        })?;
+        let mut reader = BufReader::with_capacity(1 << 16, decoder);
         parse(&mut reader).map_err(|e| e.context("in zstd segment"))?;
         drop(reader);
-        return Ok(pos.get());
+        return Ok(data.len() - src.len());
     }
     for (magic, name) in UNSUPPORTED {
         if data.starts_with(magic) {
@@ -61,85 +57,10 @@ where
     ))
 }
 
-/// A cursor over the image that frame decoders share, so the position after
-/// the last frame is known.
-struct Cursor<'a> {
-    data: &'a [u8],
-    pos: Rc<Cell<usize>>,
-}
-
-impl Read for Cursor<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let pos = self.pos.get();
-        let rest = &self.data[pos.min(self.data.len())..];
-        let n = rest.len().min(buf.len());
-        buf[..n].copy_from_slice(&rest[..n]);
-        self.pos.set(pos + n);
-        Ok(n)
-    }
-}
-
-type FrameDecoder<'a> =
-    ruzstd::decoding::StreamingDecoder<Cursor<'a>, ruzstd::decoding::FrameDecoder>;
-
-/// Consecutive zstd frames as one stream, as `zstd -d` and the kernel read
-/// them. Skippable frames are skipped; anything else ends the segment.
-struct Frames<'a> {
-    data: &'a [u8],
-    pos: Rc<Cell<usize>>,
-    frame: Option<FrameDecoder<'a>>,
-}
-
-impl Frames<'_> {
-    /// Start the next frame; false at the end of the segment.
-    fn next_frame(&mut self) -> io::Result<bool> {
-        loop {
-            let pos = self.pos.get();
-            let rest = &self.data[pos.min(self.data.len())..];
-            if rest.starts_with(ZSTD) {
-                let cursor = Cursor {
-                    data: self.data,
-                    pos: self.pos.clone(),
-                };
-                let frame = ruzstd::decoding::StreamingDecoder::new(cursor)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                self.frame = Some(frame);
-                return Ok(true);
-            }
-            // Skippable frames: magic 0x184D2A5?, little endian, then a size.
-            if rest.len() >= 8 && rest[1..4] == [0x2a, 0x4d, 0x18] && rest[0] & 0xf0 == 0x50 {
-                let size = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]) as usize;
-                self.pos.set(pos + 8 + size);
-                continue;
-            }
-            return Ok(false);
-        }
-    }
-}
-
-impl Read for Frames<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            if let Some(frame) = &mut self.frame {
-                let n = frame.read(buf)?;
-                if n > 0 {
-                    return Ok(n);
-                }
-                self.frame = None;
-            }
-            if !self.next_frame()? {
-                return Ok(0);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpio::tests::{Writer, unpack};
     use std::io::Write as _;
 
     fn gzip(data: &[u8]) -> Vec<u8> {
@@ -191,66 +112,77 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_zstd_frames_are_one_segment() {
-        // As `zstd -d` and the kernel read them, an entry may span two frames.
-        let mut image = zstd(b"one ");
-        image.extend(zstd(b"two"));
+    fn a_zstd_frame_is_one_segment() {
+        // The kernel's unzstd returns at the end of a frame, too.
+        let first = zstd(b"first");
+        let mut image = first.clone();
+        image.extend(zstd(b"second"));
         let (out, used) = segment_at(&image).unwrap();
-        assert_eq!(out, "one two");
-        assert_eq!(used, image.len());
+        assert_eq!(out, "first");
+        assert_eq!(used, first.len());
+        assert_eq!(
+            segment_at(&image[used..]).unwrap(),
+            ("second".to_string(), image.len() - used)
+        );
+
+        // Neither padding nor a skippable frame after it is part of it.
+        for tail in [vec![0u8; 512], skippable(b"x")] {
+            let mut image = first.clone();
+            image.extend(tail);
+            assert_eq!(
+                segment_at(&image).unwrap(),
+                ("first".to_string(), first.len())
+            );
+        }
     }
 
     #[test]
-    fn skippable_frames_are_stepped_over_anything_else_ends_the_segment() {
-        // Between two frames a skippable frame belongs to the same segment.
-        let mut image = zstd(b"one ");
-        image.extend(skippable(b"arbitrary bytes"));
-        image.extend(zstd(b"two"));
-        assert_eq!(
-            segment_at(&image).unwrap(),
-            ("one two".to_string(), image.len())
-        );
+    fn frames_the_kernel_would_not_unpack_are_refused() {
+        let one = Writer::default().file("init", b"one").trailer();
+        let two = Writer::default().file("init", b"two").trailer();
 
-        // The padding after a segment is not part of it: the caller skips it.
-        let frame = zstd(b"data");
-        let mut image = frame.clone();
-        image.extend(std::iter::repeat_n(0u8, 512));
-        assert_eq!(
-            segment_at(&image).unwrap(),
-            ("data".to_string(), frame.len())
-        );
+        // Whole archives in consecutive frames: the last one wins.
+        let mut image = zstd(&one);
+        image.extend(zstd(&two));
+        assert_eq!(unpack(&image).unwrap(), unpack(&two).unwrap());
 
-        // Only 0x184D2A50 to 0x184D2A5F are skippable; the caller then sees
-        // junk and refuses the image instead of measuring less than it holds.
-        let mut bogus = skippable(b"x");
-        bogus[0] = 0x60;
-        let mut image = frame.clone();
-        image.extend(&bogus);
-        assert_eq!(
-            segment_at(&image).unwrap(),
-            ("data".to_string(), frame.len())
-        );
+        // The kernel stops at a skippable frame and keeps the first archive,
+        // so the image must not measure as the second.
+        let mut image = zstd(&one);
+        image.extend(skippable(b"x"));
+        image.extend(zstd(&two));
+        let err = unpack(&image).unwrap_err().to_string();
+        assert!(err.contains("invalid magic"), "{err}");
+
+        // Nor does it continue an entry in the next frame.
+        let (a, b) = one.split_at(50);
+        let mut image = zstd(a);
+        image.extend(zstd(b));
+        let err = unpack(&image).unwrap_err().to_string();
+        assert!(err.contains("truncated cpio header"), "{err}");
     }
 
     #[test]
     fn unsupported_compressions_are_named() {
         // The one error a user with an xz, lz4 or lzo initrd sees: it names
         // the compression instead of the generic "invalid magic", which
-        // would look like a corrupt image. The list is the kernel's
-        // (lib/decompress.c), so every image the kernel could unpack and
-        // this measurer cannot is covered.
-        let mut named = Vec::new();
-        for &(magic, name) in UNSUPPORTED {
+        // would look like a corrupt image. The magics are spelled out here so
+        // a wrong one in the table fails.
+        let cases: [(&[u8], &str); 5] = [
+            (b"\xfd7zXZ\x00", "xz"),
+            (b"\x5d\x00\x00", "lzma"),
+            (b"BZh", "bzip2"),
+            (b"\x89LZO", "lzo"),
+            (b"\x02\x21\x4c\x18", "lz4"),
+        ];
+        assert_eq!(cases.len(), UNSUPPORTED.len());
+        for (magic, name) in cases {
             let mut data = magic.to_vec();
             data.extend(b"whatever");
-            let err = segment(&data, |_| Ok(())).unwrap_err();
-            let text = err.to_string();
-            assert!(matches!(err, Error::Failed(_)), "{name}: {text}");
+            let text = segment(&data, |_| Ok(())).unwrap_err().to_string();
             assert!(text.starts_with(&format!("{name}-compressed")), "{text}");
             assert!(text.contains("use zstd or gzip"), "{text}");
-            named.push(name);
         }
-        assert_eq!(named, ["xz", "lzma", "bzip2", "lzo", "lz4"]);
     }
 
     #[test]

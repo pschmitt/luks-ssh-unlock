@@ -401,15 +401,9 @@ mod tests {
             .file("etc/machine-id", b"build\n")
             .symlink("init", "/nix/store/x-init")
             .trailer();
-        if compress(b"").starts_with(b"\x28\xb5\x2f\xfd") {
-            // Consecutive zstd frames are one stream: split mid-entry.
-            let (a, b) = main.split_at(100);
-            img.extend(compress(a));
-            img.extend(compress(b));
-        } else {
-            // Each gzip member is a segment of its own, as in the kernel.
-            img.extend(compress(&main));
-        }
+        // Each zstd frame or gzip member is a segment of its own, as in the
+        // kernel.
+        img.extend(compress(&main));
         let secrets = Writer::default()
             .file("etc/ssh/initrd/ssh_host_ed25519_key", b"secret")
             .trailer();
