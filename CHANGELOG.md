@@ -277,6 +277,11 @@ options and the container interface are compatible.
 
 ### Fixed
 
+- A controller that finds its target gone from the initrd while it still
+  checks it (another controller or someone at the console unlocked it first)
+  no longer logs a refusal such as "cannot detect the architecture"; it notes
+  it and checks again.
+
 - Update `url` to 2.5.9 to address RUSTSEC-2026-0592.
 
 - Receiver accounts can traverse existing private baseline parent directories

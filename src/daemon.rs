@@ -107,12 +107,31 @@ impl Ctx {
 
     /// The initrd and TPM checks: `None` to go ahead and unlock, else the
     /// state the refusal left.
+    /// A check that could not run (rather than one that found a difference)
+    /// may only mean the host left its initrd meanwhile: another unlocker or
+    /// someone at the console was faster. That is not worth a warning; the
+    /// next check sees it booted.
+    fn left_initrd(&mut self, host: &str) -> bool {
+        match self.is_initrd() {
+            Ok(InitrdProbe::Yes) => false,
+            Ok(_) | Err(_) => {
+                self.log.info(format!(
+                    "{host} left its initrd while it was being checked (unlocked elsewhere?); checking again"
+                ));
+                true
+            }
+        }
+    }
+
     fn verify_or_refuse(&mut self, host: &str) -> Result<Option<State>> {
         let mut reasons: Vec<String> = Vec::new();
         let mut entries: Option<Vec<String>> = None;
         let mut pcrs = None;
         match self.check_initrd_checksum()? {
             ChecksumResult::Failed(reason) => {
+                if self.left_initrd(host) {
+                    return Ok(Some(State::Initrd));
+                }
                 let msg = format!("Not unlocking {host}: {reason}.{}", self.retry_hint());
                 self.refuse(State::ChecksumFailed, &msg, None);
                 return Ok(Some(State::ChecksumFailed));
@@ -125,6 +144,9 @@ impl Ctx {
         }
         match self.check_tpm_pcrs()? {
             TpmResult::Failed(reason) => {
+                if self.left_initrd(host) {
+                    return Ok(Some(State::Initrd));
+                }
                 reasons.push(reason);
                 let state = if entries.is_some() {
                     State::ChecksumFailed

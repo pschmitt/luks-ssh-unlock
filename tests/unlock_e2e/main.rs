@@ -497,6 +497,37 @@ fn missing_baseline_is_not_unlocked() {
 }
 
 #[test]
+fn a_host_that_leaves_its_initrd_during_the_check_is_not_reported() {
+    // Another unlocker sends the passphrase while this one still checks:
+    // the check cannot finish because the initrd is gone. That is no failure.
+    let fx = Fixture::new();
+    let d = fx.path().display();
+    let script = fx.write(
+        "initrd-checksum",
+        0o700,
+        &format!(
+            "#!/bin/sh\nrm -f '{d}/state/initrd'\necho 'ERR cannot detect the architecture of 127.0.0.1' >&2\nexit 2\n"
+        ),
+    );
+    let baseline = fx.write("baseline", 0o600, "initrd-v1");
+    let run = fx.run_once(&[
+        ("INITRD_CHECKSUM_SCRIPT", script.to_str().unwrap()),
+        ("INITRD_CHECKSUM_FILE", baseline.to_str().unwrap()),
+    ]);
+    assert!(fx.attempts().is_empty(), "{}", why(&run, &fx));
+    assert!(!fx.unlocked());
+    assert_no_leak(&fx, &run);
+    assert!(
+        run.stderr
+            .contains("left its initrd while it was being checked"),
+        "{}",
+        why(&run, &fx)
+    );
+    assert!(!run.stderr.contains("Not unlocking"), "{}", why(&run, &fx));
+    assert!(fx.events().is_empty(), "{:?}", fx.events());
+}
+
+#[test]
 fn force_skips_the_checksum_gate() {
     let fx = Fixture::new();
     let script = install_checksum_script(&fx);
