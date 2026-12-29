@@ -3,11 +3,11 @@
     "console": {
       "flake": false,
       "locked": {
-        "lastModified": 1798443596,
-        "narHash": "sha256-drbhrqwPdIipiCLJ/TuR23MJdDTqzc9974iW38LdE30=",
+        "lastModified": 1798466547,
+        "narHash": "sha256-W39G6LZn1RB+Jn5KhXABt1vfF5pS3Z0w4UR+RcGp4wM=",
         "owner": "pschmitt",
         "repo": "console",
-        "rev": "4f3cda74325ee8b452c59df97e1ffe8d52b68ebe",
+        "rev": "e4b946fe8943ee48afbc5154689834a2b55f3cf4",
         "type": "github"
       },
       "original": {
